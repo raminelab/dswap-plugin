@@ -1,0 +1,80 @@
+name: Publish Valenced Plugin Repository
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "valenced-plugin/**"
+      - ".github/workflows/publish-valenced.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: publish-valenced-pages
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install & build Valenced plugin bundle
+        working-directory: valenced-plugin
+        run: |
+          npm install --no-audit --no-fund
+          npm run release
+
+      - name: Prepare gh-pages pool & index.json
+        env:
+          POOL_REMOTE: https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_FULL: ${{ github.repository }}
+        run: |
+          OWNER_LC="${REPO_OWNER,,}"
+          REPO_NAME="${REPO_FULL#*/}"
+          if [ "${REPO_NAME}" = "${OWNER_LC}.github.io" ]; then
+            BASE_URL="https://${OWNER_LC}.github.io"
+          else
+            BASE_URL="https://${OWNER_LC}.github.io/${REPO_NAME}"
+          fi
+
+          mkdir -p _gh_pages
+          if git ls-remote --exit-code --heads "$POOL_REMOTE" gh-pages >/dev/null 2>&1; then
+            git clone --depth 1 --branch gh-pages "$POOL_REMOTE" _gh_pages
+          else
+            git init _gh_pages
+            git -C _gh_pages checkout --orphan gh-pages
+            git -C _gh_pages remote add origin "$POOL_REMOTE"
+          fi
+
+          mkdir -p _gh_pages/pool
+          cp -f valenced-plugin/build/dist/*.zip _gh_pages/pool/
+
+          (
+            cd valenced-plugin
+            npx valenced-plugin generate-index \
+              --dist ../_gh_pages/pool \
+              --base-url "${BASE_URL}/pool" \
+              --out ../_gh_pages/index.json
+          )
+
+          git -C _gh_pages config user.name "github-actions[bot]"
+          git -C _gh_pages config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C _gh_pages add pool index.json
+          if git -C _gh_pages diff --cached --quiet; then
+            echo "Valenced gh-pages pool & index.json are already up to date."
+          else
+            git -C _gh_pages commit -m "Publish Valenced plugin repository"
+            git -C _gh_pages push -u origin gh-pages
+          fi

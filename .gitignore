@@ -1,0 +1,23 @@
+# Dependencies
+node_modules/
+
+# Cloudflare Wrangler local state & secrets
+.wrangler/
+**/.wrangler/
+.dev.vars
+.env
+.env.*
+
+# Build artifacts & local outputs
+valenced-plugin/build/
+valenced-plugin/plugins/*/build/
+valenced-plugin/themes/*/build/
+*.tsbuildinfo
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+*.log
+*.xcuserstate
+xcuserdata/
+DerivedData/

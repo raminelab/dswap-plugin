@@ -1,0 +1,24 @@
+{
+  "name": "discord-swap-valenced",
+  "version": "3.2.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "valenced-plugin build",
+    "build:dev": "valenced-plugin build --dev",
+    "pack": "node scripts/pack-js-plugin.mjs",
+    "release": "valenced-plugin build && node scripts/pack-js-plugin.mjs",
+    "generate-index": "valenced-plugin generate-index",
+    "serve": "valenced-plugin serve",
+    "lint:types": "tsc -b plugins/*/tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@valenced/plugin-cli": "git+https://github.com/Valenced/valenced-plugin-cli.git",
+    "@valenced/types": "git+https://github.com/Valenced/valenced-types.git"
+  },
+  "devDependencies": {
+    "@types/react": "^19.2.18",
+    "react-native": "0.81.6",
+    "typescript": "^5.8.0"
+  }
+}

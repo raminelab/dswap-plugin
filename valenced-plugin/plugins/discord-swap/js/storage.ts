@@ -1,0 +1,624 @@
+import { ToastActionCreators } from "@valenced/discord/actions";
+import { Dispatcher, Stores, onFluxEventDispatched } from "@valenced/discord/flux";
+import type { JsonStorage } from "@valenced/json-storage";
+import { lookupModule, lookupModules } from "@valenced/modules/finders";
+import { withProps } from "@valenced/modules/finders/filters";
+import { reloadApp } from "@valenced/modules/native/app";
+import { instead } from "@valenced/patcher";
+import {
+    type AllModes,
+    cleanRawToken,
+    clampLockMinutes,
+    decodeTokenUserId,
+    DEFAULT_WORKER_URL,
+    type IncomingPolicy,
+    type LockRecord,
+    MAX_SESSION_STACK,
+    type PersistedPluginState,
+    type SavedSession,
+    type SyncConfig
+} from "./types";
+
+export const DEFAULT_PERSISTED_STATE: PersistedPluginState = {
+    workerUrl: DEFAULT_WORKER_URL,
+    stack: [],
+    lockout: null,
+    policy: { autoAccept: false, autoReject: false },
+    syncConfig: null,
+    deviceId: ""
+};
+
+let storageRef: JsonStorage<PersistedPluginState> | null = null;
+let cachedState: PersistedPluginState = {
+    ...DEFAULT_PERSISTED_STATE,
+    stack: [],
+    policy: { ...DEFAULT_PERSISTED_STATE.policy }
+};
+
+let protectionCleanups: Array<() => void> = [];
+let internalTokenSwitchUntil = 0;
+
+export function bindJsonStorage(storage: JsonStorage<PersistedPluginState>): void {
+    storageRef = storage;
+}
+
+export function isInternalTokenSwitchActive(): boolean {
+    return Date.now() < internalTokenSwitchUntil;
+}
+
+export function formatUserLabel(
+    globalName: string | null | undefined,
+    username: string | null | undefined,
+    fallback = "Discord User"
+): string {
+    const g = typeof globalName === "string" ? globalName.trim() : "";
+    const u = typeof username === "string" ? username.trim() : "";
+    if (g && u && g !== u) return `${g} (${u})`;
+    return g || u || fallback;
+}
+
+export function showToast(message: string, type: "success" | "failure" | "message" = "message"): void {
+    try {
+        const variant = type === "success" ? "success" : type === "failure" ? "critical" : "default";
+        const fn = ToastActionCreators?.open as unknown as ((...args: unknown[]) => void) | undefined;
+        if (typeof fn === "function") {
+            if (fn.length >= 2) {
+                fn(`dswap_${Date.now()}`, { text: message, variant, duration: 3500 });
+            } else {
+                fn({ key: `dswap_${Date.now()}`, content: message });
+            }
+            return;
+        }
+    } catch {
+        // Fallback log below.
+    }
+    console.log(`[DiscordSwap] ${message}`);
+}
+
+function getAuthStore(): { getToken?: () => string | null; getId?: () => string | null } | null {
+    const store = (Stores as Record<string, any>).AuthenticationStore;
+    if (store?.getToken) return store;
+    const [found] = lookupModule(withProps<{ getToken: () => string | null; getId?: () => string | null }>("getToken", "getId"));
+    return found || null;
+}
+
+function getUserStore(): {
+    getCurrentUser?: () => { id?: string; username?: string | null; globalName?: string | null } | undefined;
+    getUser?: (id: string) => { id?: string; username?: string | null; globalName?: string | null } | undefined;
+} | null {
+    const store = (Stores as Record<string, any>).UserStore;
+    if (store?.getCurrentUser) return store;
+    const [found] = lookupModule(withProps<any>("getCurrentUser", "getUser"));
+    return found || null;
+}
+
+function getChannelStore(): {
+    getChannel?: (id: string) => any;
+} | null {
+    const store = (Stores as Record<string, any>).ChannelStore;
+    if (store?.getChannel) return store;
+    const [found] = lookupModule(withProps<any>("getChannel", "getDMFromUserId"));
+    return found || null;
+}
+
+function getSelectedChannelStore(): {
+    getChannelId?: () => string | null;
+} | null {
+    const store = (Stores as Record<string, any>).SelectedChannelStore;
+    if (store?.getChannelId) return store;
+    const [found] = lookupModule(withProps<any>("getChannelId", "getLastSelectedChannelId"));
+    return found || null;
+}
+
+export function getActiveToken(): string | null {
+    try {
+        const token = getAuthStore()?.getToken?.();
+        return cleanRawToken(token);
+    } catch {
+        return null;
+    }
+}
+
+export function getActiveIdentity(): { userId: string | null; name: string } {
+    try {
+        const user = getUserStore()?.getCurrentUser?.();
+        if (user?.id) {
+            return {
+                userId: String(user.id),
+                name: formatUserLabel(user.globalName, user.username)
+            };
+        }
+    } catch {
+        // Ignore store access error.
+    }
+
+    const tokId = decodeTokenUserId(getActiveToken());
+    if (tokId) return { userId: tokId, name: "Discord User" };
+    return { userId: null, name: "Discord User" };
+}
+
+export function detectCurrentDmTarget(): { userId: string; name: string; source: "dm" } | null {
+    try {
+        const channelId = getSelectedChannelStore()?.getChannelId?.();
+        if (!channelId) return null;
+        const channel = getChannelStore()?.getChannel?.(channelId);
+        if (!channel) return null;
+        const isDm = typeof channel.isDM === "function" ? channel.isDM() : channel.type === 1;
+        if (!isDm) return null;
+
+        const recipientId = channel.getRecipientId?.() ?? channel.recipients?.[0] ?? null;
+        if (!recipientId) return null;
+        const user = getUserStore()?.getUser?.(String(recipientId));
+        const name = user ? formatUserLabel(user.globalName, user.username) : String(recipientId);
+        return { userId: String(recipientId), name, source: "dm" };
+    } catch {
+        return null;
+    }
+}
+
+export async function loadPersistedState(): Promise<PersistedPluginState> {
+    if (!storageRef) return cachedState;
+    try {
+        const loaded = await storageRef.get();
+        const policyAutoAccept = Boolean(loaded?.policy?.autoAccept);
+        const policyAutoReject = !policyAutoAccept && Boolean(loaded?.policy?.autoReject);
+        let deviceId = typeof loaded?.deviceId === "string" ? loaded.deviceId.trim() : "";
+        let needsSave = false;
+        if (!deviceId) {
+            deviceId = `val_${Math.random().toString(36).slice(2, 10)}`;
+            needsSave = true;
+        }
+
+        cachedState = {
+            workerUrl:
+                typeof loaded?.workerUrl === "string" && loaded.workerUrl.trim()
+                    ? loaded.workerUrl.trim()
+                    : DEFAULT_WORKER_URL,
+            stack: Array.isArray(loaded?.stack) ? loaded.stack.slice(0, MAX_SESSION_STACK) : [],
+            lockout: loaded?.lockout && typeof loaded.lockout === "object" ? loaded.lockout : null,
+            policy: { autoAccept: policyAutoAccept, autoReject: policyAutoReject },
+            syncConfig:
+                loaded?.syncConfig && typeof loaded.syncConfig === "object" && loaded.syncConfig.codeHash
+                    ? loaded.syncConfig
+                    : null,
+            deviceId
+        };
+
+        if (needsSave) {
+            await persistAll();
+        }
+    } catch {
+        // Ignore read failure and retain defaults.
+    }
+    return cachedState;
+}
+
+async function persistAll(): Promise<void> {
+    if (!storageRef) return;
+    try {
+        await storageRef.set(cachedState, true);
+    } catch {
+        // Ignore write error.
+    }
+}
+
+export function getWorkerUrl(): string {
+    return cachedState.workerUrl || DEFAULT_WORKER_URL;
+}
+
+export async function setWorkerUrl(nextUrl: string): Promise<void> {
+    const trimmed = nextUrl.trim();
+    cachedState = { ...cachedState, workerUrl: trimmed || DEFAULT_WORKER_URL };
+    await persistAll();
+}
+
+export function getSessionStack(): SavedSession[] {
+    return cachedState.stack;
+}
+
+export function hasSavedCustomSessions(): boolean {
+    return cachedState.stack.length > 0;
+}
+
+export function getSavedSessionCount(): number {
+    return cachedState.stack.length;
+}
+
+export function isSwappedSession(): boolean {
+    return cachedState.stack.length > 0;
+}
+
+export function getLockRecord(): LockRecord | null {
+    return cachedState.lockout;
+}
+
+export function isSessionLocked(now = Date.now()): boolean {
+    return Boolean(cachedState.lockout?.sessionLocked && cachedState.lockout.lockedUntil > now);
+}
+
+export function isCooldownActive(now = Date.now()): boolean {
+    return Boolean(cachedState.lockout?.lockedUntil && cachedState.lockout.lockedUntil > now);
+}
+
+export function getIncomingPolicy(): IncomingPolicy {
+    return cachedState.policy;
+}
+
+export async function setIncomingPolicy(next: Partial<IncomingPolicy>): Promise<IncomingPolicy> {
+    let autoAccept = typeof next.autoAccept === "boolean" ? next.autoAccept : cachedState.policy.autoAccept;
+    let autoReject = typeof next.autoReject === "boolean" ? next.autoReject : cachedState.policy.autoReject;
+    if (next.autoAccept === true) autoReject = false;
+    else if (next.autoReject === true) autoAccept = false;
+    cachedState = { ...cachedState, policy: { autoAccept, autoReject } };
+    await persistAll();
+    return cachedState.policy;
+}
+
+export function getSyncConfig(): SyncConfig | null {
+    return cachedState.syncConfig;
+}
+
+export async function setSyncConfig(next: SyncConfig | null): Promise<void> {
+    cachedState = { ...cachedState, syncConfig: next };
+    await persistAll();
+}
+
+export function getSyncDeviceId(): string {
+    if (!cachedState.deviceId) {
+        cachedState = { ...cachedState, deviceId: `val_${Math.random().toString(36).slice(2, 10)}` };
+    }
+    return cachedState.deviceId;
+}
+
+async function saveStack(stack: SavedSession[]): Promise<void> {
+    cachedState = { ...cachedState, stack: stack.slice(0, MAX_SESSION_STACK) };
+    await persistAll();
+}
+
+async function saveLockout(lockout: LockRecord | null): Promise<void> {
+    cachedState = { ...cachedState, lockout };
+    await persistAll();
+}
+
+async function applyTokenOnDiscord(cleanToken: string): Promise<void> {
+    internalTokenSwitchUntil = Date.now() + 5000;
+    try {
+        const [authActions] = lookupModule(withProps<{ loginToken: (t: string) => unknown }>("loginToken"));
+        if (typeof authActions?.loginToken === "function") {
+            try {
+                await Promise.resolve(authActions.loginToken(cleanToken));
+                for (let i = 0; i < 6; i++) {
+                    if (getActiveToken() === cleanToken) return;
+                    await new Promise(r => setTimeout(r, 200));
+                }
+                return;
+            } catch (err) {
+                console.warn("[DiscordSwap] loginToken error:", err);
+            }
+        }
+
+        const [multiActions] = lookupModule(withProps<{ switchAccountToken: (t: string) => unknown }>("switchAccountToken"));
+        if (typeof multiActions?.switchAccountToken === "function") {
+            try {
+                await Promise.resolve(multiActions.switchAccountToken(cleanToken));
+                return;
+            } catch (err) {
+                console.warn("[DiscordSwap] switchAccountToken error:", err);
+            }
+        }
+
+        await Dispatcher.dispatch({ type: "LOGIN_SUCCESS", token: cleanToken });
+        for (let i = 0; i < 5; i++) {
+            if (getActiveToken() === cleanToken) return;
+            await new Promise(r => setTimeout(r, 200));
+        }
+        reloadApp();
+    } finally {
+        internalTokenSwitchUntil = Date.now() + 2000;
+    }
+}
+
+export async function switchIntoToken(targetToken: string): Promise<void> {
+    const cleanTarget = cleanRawToken(targetToken);
+    if (!cleanTarget) {
+        showToast("Invalid session token received.", "failure");
+        return;
+    }
+
+    const curToken = getActiveToken();
+    if (curToken && curToken !== cleanTarget) {
+        const { userId, name } = getActiveIdentity();
+        await saveStack([
+            ...cachedState.stack,
+            {
+                rawToken: curToken,
+                userId: userId || "unknown",
+                name,
+                switchedAt: Date.now()
+            }
+        ]);
+    }
+
+    await applyTokenOnDiscord(cleanTarget);
+}
+
+export async function startTimedLockout(params: {
+    lockMinutes: number;
+    originalToken: string | null;
+    lockedToken: string;
+    mode: AllModes;
+}): Promise<LockRecord | null> {
+    const safeMinutes = clampLockMinutes(params.lockMinutes);
+    if (safeMinutes <= 0) return null;
+    const record: LockRecord = {
+        lockedUntil: Date.now() + safeMinutes * 60_000,
+        sessionLocked: true,
+        lockMinutes: safeMinutes,
+        originalToken: cleanRawToken(params.originalToken),
+        lockedToken: cleanRawToken(params.lockedToken),
+        mode: params.mode
+    };
+    await saveLockout(record);
+    return record;
+}
+
+export async function setExactTimedLockout(params: {
+    lockedUntil: number;
+    sessionLocked: boolean;
+    originalToken: string | null;
+    lockedToken: string | null;
+    mode: AllModes;
+}): Promise<LockRecord | null> {
+    if (params.lockedUntil <= Date.now()) {
+        await saveLockout(null);
+        return null;
+    }
+    const record: LockRecord = {
+        lockedUntil: params.lockedUntil,
+        sessionLocked: params.sessionLocked,
+        lockMinutes: Math.max(1, Math.ceil((params.lockedUntil - Date.now()) / 60_000)),
+        originalToken: cleanRawToken(params.originalToken),
+        lockedToken: cleanRawToken(params.lockedToken),
+        mode: params.mode
+    };
+    await saveLockout(record);
+    return record;
+}
+
+export async function clearAllSyncSessionData(targetReturnToken?: string | null): Promise<void> {
+    const fallbackOrig = cleanRawToken(targetReturnToken) || cleanRawToken(cachedState.stack[0]?.rawToken);
+    await saveStack([]);
+    if (fallbackOrig && fallbackOrig !== getActiveToken()) {
+        await applyTokenOnDiscord(fallbackOrig);
+    }
+}
+
+export async function goBackPrevious(): Promise<{
+    ok: boolean;
+    error?: string;
+    restoredToken?: string;
+    remainingCount?: number;
+}> {
+    if (isSessionLocked()) {
+        return { ok: false, error: "Session is locked by timer. Use Force Stop to restore original." };
+    }
+    if (cachedState.stack.length === 0) {
+        return { ok: false, error: "No previous session saved." };
+    }
+
+    const nextStack = [...cachedState.stack];
+    const target = nextStack.pop()!;
+    const cleanTarget = cleanRawToken(target.rawToken);
+    if (!cleanTarget) {
+        await saveStack(nextStack);
+        return { ok: false, error: "Saved previous token is invalid." };
+    }
+
+    await saveStack(nextStack);
+    showToast(`Returning to ${target.name}...`, "success");
+    await applyTokenOnDiscord(cleanTarget);
+    return { ok: true, restoredToken: cleanTarget, remainingCount: nextStack.length };
+}
+
+export async function goBackOriginal(): Promise<{ ok: boolean; error?: string }> {
+    if (isSessionLocked()) {
+        return { ok: false, error: "Session is locked by timer. Use Force Stop to restore original." };
+    }
+    if (cachedState.stack.length === 0) {
+        return { ok: false, error: "No original session saved." };
+    }
+
+    const original = cachedState.stack[0];
+    const cleanOrig = cleanRawToken(original.rawToken);
+    if (!cleanOrig) {
+        await saveStack([]);
+        return { ok: false, error: "Saved original token is invalid." };
+    }
+
+    await saveStack([]);
+    showToast(`Returning to original account (${original.name})...`, "success");
+    await applyTokenOnDiscord(cleanOrig);
+    return { ok: true };
+}
+
+export async function forceStopSwap(): Promise<{
+    ok: boolean;
+    cooldownRemainingMs: number;
+    cooldownUntil: number;
+    mode: AllModes | null;
+}> {
+    const now = Date.now();
+    const prevMode = cachedState.lockout?.mode ?? null;
+    const prevUntil = cachedState.lockout?.lockedUntil ?? 0;
+    const cooldownRemainingMs = prevUntil ? Math.max(0, prevUntil - now) : 0;
+    const origToken = cleanRawToken(cachedState.stack[0]?.rawToken || cachedState.lockout?.originalToken);
+
+    if (cachedState.lockout && cooldownRemainingMs > 0) {
+        await saveLockout({
+            ...cachedState.lockout,
+            sessionLocked: false,
+            lockedToken: null,
+            originalToken: null
+        });
+    } else {
+        await saveLockout(null);
+    }
+
+    await saveStack([]);
+
+    if (origToken && origToken !== getActiveToken()) {
+        await applyTokenOnDiscord(origToken);
+    }
+
+    showToast(
+        cooldownRemainingMs > 0
+            ? "Force stopped! Original account restored (cooldown still active)."
+            : "Force stopped! Original account restored.",
+        "success"
+    );
+
+    return { ok: true, cooldownRemainingMs, cooldownUntil: cooldownRemainingMs > 0 ? prevUntil : 0, mode: prevMode };
+}
+
+export async function checkAndHandleLockoutExpiry(onExpiredSession?: () => void): Promise<LockRecord | null> {
+    const lock = cachedState.lockout;
+    if (!lock) return null;
+    const now = Date.now();
+    if (lock.lockedUntil > now) return lock;
+
+    const wasSessionLocked = lock.sessionLocked;
+    const origToken = cleanRawToken(cachedState.stack[0]?.rawToken || lock.originalToken);
+
+    await saveLockout(null);
+
+    if (wasSessionLocked) {
+        await saveStack([]);
+        if (origToken && origToken !== getActiveToken()) {
+            showToast("Timed swap ended! Returning to your original account...", "success");
+            await applyTokenOnDiscord(origToken);
+        } else {
+            showToast("Timed swap lock expired.", "message");
+        }
+        onExpiredSession?.();
+    }
+
+    return null;
+}
+
+export async function openOrCreateDmChannel(
+    targetUserId: string,
+    fallbackName = ""
+): Promise<{ channelId: string; targetUserId: string; targetName: string }> {
+    const recipientId = String(targetUserId || "").trim();
+    if (!/^\d{15,22}$/.test(recipientId)) {
+        throw new Error("Invalid target Discord User ID.");
+    }
+
+    const token = getActiveToken();
+    if (!token) {
+        throw new Error("Active session token unavailable.");
+    }
+
+    const res = await fetch("https://discord.com/api/v9/users/@me/channels", {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json",
+            Authorization: token
+        },
+        body: JSON.stringify({ recipients: [recipientId] })
+    });
+
+    const data = (await res.json().catch(() => null)) as {
+        id?: string;
+        message?: string;
+        recipients?: Array<{ id?: string; username?: string | null; global_name?: string | null }>;
+    } | null;
+
+    if (!res.ok || !data?.id) {
+        throw new Error(data?.message || `Failed to create/open DM (HTTP ${res.status}).`);
+    }
+
+    const channelId = String(data.id);
+    const recipient = Array.isArray(data.recipients)
+        ? data.recipients.find(r => String(r?.id) === recipientId)
+        : undefined;
+    const targetName = recipient
+        ? formatUserLabel(recipient.global_name, recipient.username)
+        : fallbackName || "User";
+
+    try {
+        const [chanSel] = lookupModule(withProps<{ selectPrivateChannel: (id: string) => void }>("selectPrivateChannel"));
+        if (typeof chanSel?.selectPrivateChannel === "function") {
+            chanSel.selectPrivateChannel(channelId);
+        } else {
+            const [nav] = lookupModule(withProps<{ transitionTo: (path: string) => void }>("transitionTo"));
+            nav?.transitionTo?.(`/channels/@me/${channelId}`);
+        }
+    } catch {
+        // Channel created cleanly even if screen transition helper differs on this build.
+    }
+
+    return { channelId, targetUserId: recipientId, targetName };
+}
+
+export function installProtectionHooks(): void {
+    removeProtectionHooks();
+
+    // Block Account Switcher & Logout during active Swap / Timed Lockout
+    for (const [mod] of lookupModules(withProps<{ switchAccountToken: (...args: any[]) => any }>("switchAccountToken"))) {
+        protectionCleanups.push(
+            instead(mod, "switchAccountToken", (args, orig) => {
+                if (!isInternalTokenSwitchActive() && (isSessionLocked() || isSwappedSession())) {
+                    showToast("Switch Accounts is disabled during active Swap/Possess.", "failure");
+                    return Promise.resolve(false);
+                }
+                return orig(...args);
+            })
+        );
+    }
+
+    for (const [mod] of lookupModules(withProps<{ switchAccount: (...args: any[]) => any }>("switchAccount"))) {
+        protectionCleanups.push(
+            instead(mod, "switchAccount", (args, orig) => {
+                if (!isInternalTokenSwitchActive() && (isSessionLocked() || isSwappedSession())) {
+                    showToast("Switch Accounts is disabled during active Swap/Possess.", "failure");
+                    return Promise.resolve(false);
+                }
+                return orig(...args);
+            })
+        );
+    }
+
+    for (const [mod] of lookupModules(withProps<{ logout: (...args: any[]) => any }>("logout"))) {
+        protectionCleanups.push(
+            instead(mod, "logout", (args, orig) => {
+                if (!isInternalTokenSwitchActive() && isSessionLocked()) {
+                    showToast("Log Out is blocked while a Timed Swap is active.", "failure");
+                    return Promise.resolve(false);
+                }
+                return orig(...args);
+            })
+        );
+    }
+
+    protectionCleanups.push(
+        onFluxEventDispatched("LOGOUT", payload => {
+            if (!isInternalTokenSwitchActive() && isSessionLocked()) {
+                showToast("Log Out is blocked while a Timed Swap is active.", "failure");
+                return undefined;
+            }
+            return payload;
+        })
+    );
+}
+
+export function removeProtectionHooks(): void {
+    for (const cleanup of protectionCleanups) {
+        try {
+            cleanup();
+        } catch {
+            // Ignore cleanup failure.
+        }
+    }
+    protectionCleanups = [];
+}
