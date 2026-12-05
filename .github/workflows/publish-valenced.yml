@@ -24,6 +24,9 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
@@ -32,8 +35,9 @@ jobs:
       - name: Install & build Valenced plugin bundle
         working-directory: valenced-plugin
         run: |
-          npm install --legacy-peer-deps --no-audit --no-fund
-          npm run release
+          bun install
+          bun --bun run build
+          node scripts/pack-js-plugin.mjs
 
       - name: Prepare gh-pages pool & index.json
         env:
@@ -63,7 +67,7 @@ jobs:
 
           (
             cd valenced-plugin
-            npx valenced-plugin generate-index \
+            bun --bun run generate-index \
               --dist ../_gh_pages/pool \
               --base-url "${BASE_URL}/pool" \
               --out ../_gh_pages/index.json

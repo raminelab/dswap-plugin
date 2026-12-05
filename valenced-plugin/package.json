@@ -20,7 +20,19 @@
     "@types/react": "^19.2.18",
     "react": "19.2.3",
     "react-native": "0.86.0",
-    "typescript": "^5.8.0"
+    "typescript": "^7.0.2"
+  },
+  "overrides": {
+    "@react-native/community-cli-plugin": "npm:dry-uninstall",
+    "@react-native/codegen": "npm:dry-uninstall",
+    "babel-jest": "npm:dry-uninstall",
+    "babel-plugin-syntax-hermes-parser": "npm:dry-uninstall",
+    "hermes-compiler": "npm:dry-uninstall",
+    "jsc-android": "npm:dry-uninstall",
+    "react-devtools-core": "npm:dry-uninstall",
+    "recyclerlistview": "npm:dry-uninstall",
+    "react-native-gesture-handler": "npm:dry-uninstall",
+    "react-native-screens": "npm:dry-uninstall"
   },
   "trustedDependencies": [
     "@valenced/plugin-cli",

@@ -12,22 +12,22 @@ Plugin resmi **Discord Swap** untuk **Valenced** (Discord Mobile Android / iOS),
 
 ## Cara Build & Pasang ke Valenced Mobile
 
-> **Catatan:** Plugin ini 100% **JS-only** (`dist.script: "index.js"`), jadi Anda tidak memerlukan JDK atau Android SDK untuk membangunnya—cukup Node.js (>= 22.18) atau Bun.
+> **Catatan:** Plugin ini 100% **JS-only** (`dist.script: "index.js"`), jadi Anda tidak memerlukan JDK atau Android SDK untuk membangunnya—cukup **Bun** (disarankan, sama seperti `valenced-plugin-template`; `npm` gagal saat prepare git dep `@valenced/plugin-cli`) + Node.js (>= 22.18).
 
 1. Masuk ke folder `valenced-plugin/` dan instal dependensi CLI & type definitions Valenced:
    ```sh
    cd valenced-plugin
-   npm install --legacy-peer-deps
-   # atau: bun install
+   bun install
    ```
 2. Type-check & build bundle Hermes + paket ZIP plugin:
    ```sh
-   npm run lint:types
-   npm run release
+   bun run lint:types
+   bun --bun run build
+   node scripts/pack-js-plugin.mjs
    ```
    Output ZIP akan dibuat di:
    `valenced-plugin/build/dist/com.discordswap.valenced@3.2.0.zip`
 3. Untuk menguji langsung via repository lokal ke HP Anda:
-   - Jalankan server repo lokal (`npm run serve`), atau gunakan ADB forward (`npm run serve -- --base-url http://127.0.0.1:8080` + `adb reverse tcp:8080 tcp:8080`), atau hosting folder `pool/` + `index.json` (`npm run generate-index`) di static host / GitHub Pages.
+   - Jalankan server repo lokal (`bun --bun run serve`), atau gunakan ADB forward (`bun --bun run serve --base-url http://127.0.0.1:8080` + `adb reverse tcp:8080 tcp:8080`), atau hosting folder `pool/` + `index.json` (`bun --bun run generate-index`) di static host / GitHub Pages.
    - Tambahkan URL repository tersebut ke **Valenced → Repositories**, lalu install **Discord Swap**.
 4. Alternatifnya, Anda juga bisa menyalin folder `valenced-plugin/plugins/discord-swap/` langsung ke dalam monorepo `Valenced/valenced-plugin-template/plugins/discord-swap/` dan menjalankan `./gradlew packageDiscordSwap`.
