@@ -1,5 +1,6 @@
 import { ToastActionCreators } from "@valenced/discord/actions";
-import { Dispatcher, Stores, onFluxEventDispatched } from "@valenced/discord/flux";
+import { Dispatcher } from "@valenced/discord/common/flux";
+import { Stores, onFluxEventDispatched } from "@valenced/discord/flux";
 import type { JsonStorage } from "@valenced/json-storage";
 import { lookupModule, lookupModules } from "@valenced/modules/finders";
 import { withProps } from "@valenced/modules/finders/filters";

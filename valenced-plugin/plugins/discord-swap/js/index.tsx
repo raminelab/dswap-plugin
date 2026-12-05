@@ -19,6 +19,7 @@ import {
     setSyncConfig,
     showToast
 } from "./storage";
+import type { PersistedPluginState } from "./types";
 import { ValencedSwapTransport } from "./transport";
 import { DiscordSwapFloatingButton, DiscordSwapPage, openIncomingSwapAlert } from "./ui";
 
@@ -30,7 +31,7 @@ let lastKnownUserId: string | null = null;
 let autoDisconnectingSync = false;
 let pluginActive = false;
 
-export default plugin({
+export default plugin<{ jsonStorage: PersistedPluginState }>({
     jsonStorage: {
         file: "discord-swap.json",
         default: DEFAULT_PERSISTED_STATE
