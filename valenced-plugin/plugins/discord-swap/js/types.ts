@@ -66,6 +66,7 @@ export interface PersistedPluginState {
     policy: IncomingPolicy;
     syncConfig: SyncConfig | null;
     deviceId: string;
+    showFloatingButton?: boolean;
 }
 
 export interface IncomingSwapRequest {

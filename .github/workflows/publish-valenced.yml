@@ -36,6 +36,7 @@ jobs:
         working-directory: valenced-plugin
         run: |
           bun install
+          bun run lint:types
           bun --bun run build
           node scripts/pack-js-plugin.mjs
 

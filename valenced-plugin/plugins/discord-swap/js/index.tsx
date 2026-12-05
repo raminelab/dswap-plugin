@@ -1,6 +1,9 @@
 import "@valenced/plugins/types";
 import "@valenced/json-storage/types";
 import { addSettingsItemToSection, onSettingsModulesLoaded, registerSettingsItem } from "@valenced/discord/modules/settings";
+import { ReactNativeSafeAreaContext } from "@valenced/externals/react-native-safe-area-context";
+import { afterJSX } from "@valenced/react/jsx-runtime";
+import { cloneElement, type ReactNode } from "react";
 import {
     bindJsonStorage,
     DEFAULT_PERSISTED_STATE,
@@ -17,7 +20,7 @@ import {
     showToast
 } from "./storage";
 import { ValencedSwapTransport } from "./transport";
-import { DiscordSwapPage, openIncomingSwapAlert } from "./ui";
+import { DiscordSwapFloatingButton, DiscordSwapPage, openIncomingSwapAlert } from "./ui";
 
 const SETTINGS_ITEM_KEY = "DISCORD_SWAP_PANEL";
 
@@ -25,6 +28,7 @@ const transport = new ValencedSwapTransport();
 let tickTimer: ReturnType<typeof setInterval> | null = null;
 let lastKnownUserId: string | null = null;
 let autoDisconnectingSync = false;
+let pluginActive = false;
 
 export default plugin({
     jsonStorage: {
@@ -32,9 +36,39 @@ export default plugin({
         default: DEFAULT_PERSISTED_STATE
     },
 
+    init(api) {
+        try {
+            const SafeAreaProvider = ReactNativeSafeAreaContext?.SafeAreaProvider;
+            if (SafeAreaProvider) {
+                const unpatchJsx = afterJSX(SafeAreaProvider, element => {
+                    try {
+                        if (!element || !element.props) return element;
+                        return cloneElement(
+                            element,
+                            undefined,
+                            (element.props as { children?: ReactNode }).children,
+                            <DiscordSwapFloatingButton
+                                key="dswap-floating-btn"
+                                transport={transport}
+                                isActive={() => pluginActive}
+                            />
+                        );
+                    } catch {
+                        return element;
+                    }
+                });
+                api.cleanup(unpatchJsx);
+            }
+        } catch {
+            // Ignore if SafeAreaProvider hook is unavailable on this client build.
+        }
+    },
+
     async start(api) {
+        pluginActive = true;
         bindJsonStorage(api.jsonStorage);
         await loadPersistedState();
+        transport.emitChange();
         installProtectionHooks();
 
         transport.setIncomingModalHandler(req => {
@@ -120,6 +154,7 @@ export default plugin({
     },
 
     stop() {
+        pluginActive = false;
         if (tickTimer) {
             clearInterval(tickTimer);
             tickTimer = null;
@@ -127,6 +162,7 @@ export default plugin({
         autoDisconnectingSync = false;
         transport.stop();
         removeProtectionHooks();
+        transport.emitChange();
     },
 
     SettingsComponent() {

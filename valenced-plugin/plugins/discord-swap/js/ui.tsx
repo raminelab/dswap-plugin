@@ -1,20 +1,24 @@
-import { AlertActionCreators } from "@valenced/discord/actions";
+import Page from "@valenced/components/Page";
+import { ActionSheetActionCreators, AlertActionCreators } from "@valenced/discord/actions";
 import { Design } from "@valenced/discord/design";
+import { RootNavigationRef } from "@valenced/discord/modules/main_tabs_v2";
 import { Clipboard } from "@valenced/externals/react-native-clipboard";
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { ScrollView, View } from "react-native";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Animated, Dimensions, PanResponder, ScrollView, View } from "react-native";
 import {
     detectCurrentDmTarget,
     getActiveIdentity,
     getIncomingPolicy,
     getLockRecord,
     getSavedSessionCount,
+    getShowFloatingButton,
     getWorkerUrl,
     hasSavedCustomSessions,
     isCooldownActive,
     isSessionLocked,
     openOrCreateDmChannel,
     setIncomingPolicy,
+    setShowFloatingButton,
     setWorkerUrl,
     showToast
 } from "./storage";
@@ -946,7 +950,21 @@ export function DiscordSwapDashboard({ transport }: { transport: ValencedSwapTra
                             </Stack>
                         </Card>
 
-                        <TableRowGroup title="Incoming Requests Policy">
+                        <TableRowGroup title="Display & Requests Policy">
+                            <TableSwitchRow
+                                label="Floating Icon Button"
+                                subLabel="Show compact draggable icon button on screen for quick access."
+                                value={getShowFloatingButton()}
+                                onValueChange={checked => {
+                                    void setShowFloatingButton(checked).then(() => {
+                                        transport.emitChange();
+                                        showToast(
+                                            checked ? "Floating icon button enabled." : "Floating icon button hidden.",
+                                            "message"
+                                        );
+                                    });
+                                }}
+                            />
                             <TableSwitchRow
                                 label="Auto-Accept Requests"
                                 subLabel="Automatically accept incoming Swap/Possess requests."
@@ -1023,5 +1041,223 @@ export function DiscordSwapPage({ transport }: { transport: ValencedSwapTranspor
         <Page>
             <DiscordSwapDashboard transport={transport} />
         </Page>
+    );
+}
+
+function DiscordSwapActionSheet({ transport }: { transport: ValencedSwapTransport }) {
+    const { ActionSheet, BottomSheetTitleHeader } = Design;
+    const sheetMaxHeight = Math.max(420, Math.round(Dimensions.get("window").height * 0.72));
+    return (
+        <ActionSheet scrollable={false} startExpanded>
+            <BottomSheetTitleHeader
+                title="Discord Swap v3.2.0"
+                trailing={
+                    <Button
+                        size="sm"
+                        variant="secondary"
+                        text="Close"
+                        onPress={() => ActionSheetActionCreators.hideActionSheet("discord-swap-sheet")}
+                    />
+                }
+            />
+            <View style={{ maxHeight: sheetMaxHeight }}>
+                <DiscordSwapDashboard transport={transport} />
+            </View>
+        </ActionSheet>
+    );
+}
+
+export function openDashboardSheet(transport: ValencedSwapTransport): void {
+    try {
+        if (typeof ActionSheetActionCreators?.openLazy === "function") {
+            ActionSheetActionCreators.openLazy(
+                Promise.resolve({ default: DiscordSwapActionSheet }),
+                "discord-swap-sheet",
+                { transport },
+                "replaceAll"
+            );
+            return;
+        }
+    } catch {
+        // Fallback to navigation route below.
+    }
+
+    try {
+        const nav = RootNavigationRef?.getRootNavigationRef?.();
+        nav?.navigate?.("DiscordSwapRoute" as never);
+    } catch {
+        showToast("Open Discord Swap via Settings -> Valenced -> Plugins.", "message");
+    }
+}
+
+function SwapArrowIcon() {
+    return (
+        <View style={{ width: 22, height: 22, justifyContent: "center", alignItems: "center" }}>
+            {/* Top arrow pointing right */}
+            <View style={{ width: 16, height: 8, justifyContent: "center", marginBottom: 1 }}>
+                <View style={{ width: 12, height: 2.2, borderRadius: 1.5, backgroundColor: "#ffffff" }} />
+                <View
+                    style={{
+                        position: "absolute",
+                        right: 1,
+                        width: 6,
+                        height: 6,
+                        borderTopWidth: 2.2,
+                        borderRightWidth: 2.2,
+                        borderColor: "#ffffff",
+                        transform: [{ rotate: "45deg" }]
+                    }}
+                />
+            </View>
+            {/* Bottom arrow pointing left */}
+            <View style={{ width: 16, height: 8, justifyContent: "center", alignItems: "flex-end", marginTop: 1 }}>
+                <View style={{ width: 12, height: 2.2, borderRadius: 1.5, backgroundColor: "#ffffff" }} />
+                <View
+                    style={{
+                        position: "absolute",
+                        left: 1,
+                        width: 6,
+                        height: 6,
+                        borderBottomWidth: 2.2,
+                        borderLeftWidth: 2.2,
+                        borderColor: "#ffffff",
+                        transform: [{ rotate: "45deg" }]
+                    }}
+                />
+            </View>
+        </View>
+    );
+}
+
+let nextFloatingId = 1;
+let activeFloatingOwnerId: number | null = null;
+
+export function DiscordSwapFloatingButton({
+    transport,
+    isActive
+}: {
+    transport: ValencedSwapTransport;
+    isActive: () => boolean;
+}) {
+    const [, setTick] = useState(0);
+    const instanceId = useRef<number>(nextFloatingId++).current;
+    const [isOwner, setIsOwner] = useState(() => {
+        if (activeFloatingOwnerId === null) {
+            activeFloatingOwnerId = instanceId;
+            return true;
+        }
+        return false;
+    });
+
+    useEffect(() => {
+        if (activeFloatingOwnerId === null) {
+            activeFloatingOwnerId = instanceId;
+            setIsOwner(true);
+        }
+        const unsub = transport.subscribe(() => setTick(t => t + 1));
+        return () => {
+            unsub();
+            if (activeFloatingOwnerId === instanceId) {
+                activeFloatingOwnerId = null;
+            }
+        };
+    }, [transport, instanceId]);
+
+    const win = Dimensions.get("window");
+    const buttonSize = 44;
+    const clampPos = (x: number, y: number) => {
+        const w = Dimensions.get("window").width;
+        const h = Dimensions.get("window").height;
+        return {
+            x: Math.max(8, Math.min(w - buttonSize - 8, x)),
+            y: Math.max(48, Math.min(h - buttonSize - 64, y))
+        };
+    };
+
+    const posRef = useRef({
+        x: Math.max(8, win.width - buttonSize - 14),
+        y: Math.max(48, win.height - 170)
+    });
+    const pan = useRef(new Animated.ValueXY(posRef.current)).current;
+    const dragStartRef = useRef(posRef.current);
+    const transportRef = useRef(transport);
+    transportRef.current = transport;
+
+    const panResponder = useRef(
+        PanResponder.create({
+            onStartShouldSetPanResponder: () => true,
+            onMoveShouldSetPanResponder: () => true,
+            onPanResponderGrant: () => {
+                dragStartRef.current = { ...posRef.current };
+            },
+            onPanResponderMove: (_evt, gesture) => {
+                const clamped = clampPos(dragStartRef.current.x + gesture.dx, dragStartRef.current.y + gesture.dy);
+                posRef.current = clamped;
+                pan.setValue(clamped);
+            },
+            onPanResponderRelease: (_evt, gesture) => {
+                const clamped = clampPos(dragStartRef.current.x + gesture.dx, dragStartRef.current.y + gesture.dy);
+                posRef.current = clamped;
+                pan.setValue(clamped);
+                if (Math.abs(gesture.dx) < 6 && Math.abs(gesture.dy) < 6) {
+                    openDashboardSheet(transportRef.current);
+                }
+            }
+        })
+    ).current;
+
+    if (!isOwner || !isActive() || !getShowFloatingButton()) {
+        return null;
+    }
+
+    const snap = transport.getSnapshot();
+    const locked = isSessionLocked();
+    const swapped = hasSavedCustomSessions();
+    const hasPending = snap.pendingIncomingList.length > 0;
+
+    const bgColor = locked ? "#da373c" : swapped ? "#23a55a" : snap.inboxConnected ? "#5865f2" : "#4e5058";
+    const badgeColor = hasPending ? "#f0b232" : snap.syncState.paired && snap.syncState.connected ? "#23a55a" : null;
+
+    return (
+        <Animated.View
+            {...panResponder.panHandlers}
+            style={{
+                position: "absolute",
+                left: 0,
+                top: 0,
+                width: buttonSize,
+                height: buttonSize,
+                borderRadius: buttonSize / 2,
+                backgroundColor: bgColor,
+                borderWidth: 1.5,
+                borderColor: "rgba(255,255,255,0.28)",
+                justifyContent: "center",
+                alignItems: "center",
+                elevation: 10,
+                shadowColor: "#000000",
+                shadowOffset: { width: 0, height: 4 },
+                shadowOpacity: 0.4,
+                shadowRadius: 6,
+                zIndex: 9999,
+                transform: [{ translateX: pan.x }, { translateY: pan.y }]
+            }}
+        >
+            <SwapArrowIcon />
+            {badgeColor && (
+                <View
+                    style={{
+                        position: "absolute",
+                        top: 2,
+                        right: 2,
+                        width: 10,
+                        height: 10,
+                        borderRadius: 5,
+                        backgroundColor: badgeColor,
+                        borderWidth: 1.5,
+                        borderColor: "#1e1f22"
+                    }}
+                />
+            )}
+        </Animated.View>
     );
 }
