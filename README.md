@@ -1,16 +1,17 @@
-# Discord Swap
+# Discord Swap (v3.2.0)
 
-A browser extension for **Chrome** and **Firefox** that lets two consenting Discord users swap or share their Discord web sessions directly from a Direct Message (DM).
+Consent-based Discord session swapper for **Chrome**, **Firefox**, **Safari**, **Vencord (Desktop/Web)**, and **Valenced (Discord Mobile)** that lets consenting users exchange or share Discord sessions directly from a DM, Group Room, or across all of their own synced devices.
 
 ## Features
 
-- **Request Swap**: Exchange Discord sessions with your partner (both tabs switch to each other's account).
+- **Multi-Device Sync (Sync Code)**: Link all of your own devices (Browser Extension, Vencord Desktop, and Valenced Mobile) with a unique server-validated **Sync Code** (`XXXX-XXXX-XXXX`). Each device preserves its own original login token locally while mirroring active swaps, timers, **Back (Previous)**, **Back (Original)**, **Force Stop**, and catching up automatically when an offline device comes back online. Using Discord's built-in Account Switcher outside a swap automatically disconnects Sync locally.
+- **Request Swap**: Exchange Discord sessions with your partner (both sides switch to each other's account).
 - **Group Swap**: Create or join a shared room with a room code so 2 or more users can randomly swap Discord sessions with one another (nobody gets their own account).
-- **Request Possess**: Ask to use your partner's Discord session (only your tab switches; your partner stays on theirs).
-- **Invite Possess**: Invite your partner to use your Discord session (only your partner's tab switches; you stay on yours).
-- **Timed Lockout (Optional)**: Set a timer from **5 minutes up to 24 hours** (or custom **1-1440 minutes**). While locked, outgoing requests and Discord's Switch Accounts / Log Out are disabled until the timer ends or you click **Force Stop** (which returns you to your original session while keeping the remaining cooldown timer active for outgoing requests).
-- **Back (Previous & Original)**: Whenever you switch into a swapped or possessed session without an active timer lock, **Back (Previous)** and **Back (Original)** buttons appear in the popup so you can step back one session or jump straight back to your original account.
-- **Live Status & Confirmation**: Shows whether your partner is **Online** or **Offline**, displays an in-page **Accept / Decline** popup with a 30-second countdown, and notifies both sides on timeout or decline.
+- **Request Possess**: Ask to use your partner's Discord session (only your side switches; your partner stays on theirs).
+- **Invite Possess**: Invite your partner to use your Discord session (only your partner's side switches; you stay on yours).
+- **Session Protection & Timed Lockout (Optional)**: Set a timer from **5 minutes up to 24 hours** (or custom **1-1440 minutes**). While any Swap or Possess session is active (timed or untimed), Discord's **Switch Accounts** menu is disabled; during a **Timed Lockout**, outgoing requests and **Log Out** are also locked until the timer ends or you click **Force Stop** (which returns you to your original session while keeping the remaining cooldown timer active for outgoing requests).
+- **Back (Previous & Original)**: Whenever you switch into a swapped or possessed session without an active timer lock, **Back (Previous)** and **Back (Original)** buttons let you step back one session or jump straight back to your original account.
+- **Live Status & Confirmation**: Shows Online Users directory (with **Open DM**), whether your partner is **Online** or **Offline**, displays an **Accept / Decline** modal with a 30-second countdown, and supports Auto-Accept / Auto-Reject policies.
 
 ---
 
@@ -67,8 +68,8 @@ You only need a free Cloudflare account and Node.js installed.
 
 ### 6. Install on Valenced (Discord Mobile)
 
-1. Open `valenced-plugin/` and install dependencies (`npm install` or `bun install`).
-2. Run `npm run release` to build the JS bundle and package `build/dist/com.discordswap.valenced@3.2.0.zip` (or copy `valenced-plugin/plugins/discord-swap` into `valenced-plugin-template/plugins/`).
+1. **Via GitHub Pages URL (Recommended)**: Push this repository to GitHub with Actions & GitHub Pages (`gh-pages` branch) enabled, then add `https://<your-username>.github.io/<repo>` under **Valenced → Settings → Repositories** and install **Discord Swap**.
+2. **Or build locally**: Open `valenced-plugin/`, run `npm install --legacy-peer-deps` (or `bun install`) and `npm run release` to package `build/dist/com.discordswap.valenced@3.2.0.zip`.
 3. See [`valenced-plugin/README.md`](valenced-plugin/README.md) for detailed instructions.
 
 ---
@@ -89,6 +90,14 @@ You only need a free Cloudflare account and Node.js installed.
 2. One person clicks **Create Group Room** and shares the room code; everyone else enters the code and clicks **Join**.
 3. *(Optional)* The host can select a **Timed Lockout** duration.
 4. Once at least 2 members are in the room, the host clicks **Start Random Swap**. Everyone is randomly assigned another member's session.
+
+### Multi-Device Sync (Sync Code)
+
+1. Make sure all devices you want to sync are logged into the **same original Discord account** (and using the same **Worker URL**).
+2. Open **Settings** (gear icon in extensions, **Settings** tab in Vencord / Valenced) on your first device and click **Generate Sync Code**.
+3. Copy the generated code (e.g. `K7M9-X4P2-Q8WN`) and paste it into **Join** under **Multi-Device Sync** on your other devices (`Browser`, `Vencord`, or `Valenced Mobile`).
+4. Once linked (`Synced (N)`), the code persists across restarts and offline periods. Any swap, return (**Back Previous** / **Back Original**), **Force Stop**, or lockout expiration performed on one device automatically syncs to all connected devices—and any device that was offline catches up automatically upon reconnecting.
+5. Click **Disconnect** to unlink a single device, or **Revoke Code** to invalidate the code across all devices.
 
 ---
 

@@ -32,7 +32,7 @@ jobs:
       - name: Install & build Valenced plugin bundle
         working-directory: valenced-plugin
         run: |
-          npm install --no-audit --no-fund
+          npm install --legacy-peer-deps --no-audit --no-fund
           npm run release
 
       - name: Prepare gh-pages pool & index.json

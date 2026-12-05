@@ -17,7 +17,7 @@ Plugin resmi **Discord Swap** untuk **Valenced** (Discord Mobile Android / iOS),
 1. Masuk ke folder `valenced-plugin/` dan instal dependensi CLI & type definitions Valenced:
    ```sh
    cd valenced-plugin
-   npm install
+   npm install --legacy-peer-deps
    # atau: bun install
    ```
 2. Type-check & build bundle Hermes + paket ZIP plugin:
