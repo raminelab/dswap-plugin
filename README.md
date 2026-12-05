@@ -68,7 +68,7 @@ You only need a free Cloudflare account and Node.js installed.
 
 ### 6. Install on Valenced (Discord Mobile)
 
-1. Open **Valenced → Settings → Repositories**, add **`https://raminelab.github.io/dswap-plugin`**, and install **Discord Swap**.
+1. Open **Valenced → Settings → Repositories**, add **`https://raminelab.github.io/dswap-plugin/`**, and install **Discord Swap**.
 2. *(Optional)* To build from source in [`valenced-plugin/`](https://github.com/raminelab/dswap-plugin/tree/main/valenced-plugin), see [`valenced-plugin/README.md`](valenced-plugin/README.md).
 
 ---

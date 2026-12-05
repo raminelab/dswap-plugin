@@ -16,7 +16,7 @@
 Add this repository URL in **Valenced → Settings → Repositories**, then install **Discord Swap** (`com.discordswap.valenced`):
 
 ```text
-https://raminelab.github.io/dswap-plugin
+https://raminelab.github.io/dswap-plugin/
 ```
 
 ## Build from Source
