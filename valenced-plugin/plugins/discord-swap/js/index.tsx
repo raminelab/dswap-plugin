@@ -30,6 +30,7 @@ const transport = new ValencedSwapTransport();
 let tickTimer: ReturnType<typeof setInterval> | null = null;
 let lastKnownUserId: string | null = null;
 let autoDisconnectingSync = false;
+let accountMismatchTicks = 0;
 
 export default plugin<{ jsonStorage: PersistedPluginState }>({
     jsonStorage: {
@@ -150,6 +151,7 @@ export default plugin<{ jsonStorage: PersistedPluginState }>({
 
         lastKnownUserId = getActiveIdentity().userId;
         autoDisconnectingSync = false;
+        accountMismatchTicks = 0;
 
         tickTimer = setInterval(() => {
             void transport.checkLockExpiryAndSync();
@@ -162,10 +164,19 @@ export default plugin<{ jsonStorage: PersistedPluginState }>({
                 transport.ensureInboxConnected();
             }
 
-            if (curId && !hasSavedCustomSessions() && !isSessionLocked() && !isInternalTokenSwitchActive()) {
+            if (
+                curId &&
+                !hasSavedCustomSessions() &&
+                !isSessionLocked() &&
+                !isInternalTokenSwitchActive() &&
+                !transport.isSyncOperationActive()
+            ) {
                 const syncCfg = getSyncConfig();
-                if (syncCfg?.codeHash && syncCfg.ownerUserId && curId !== syncCfg.ownerUserId) {
-                    if (!autoDisconnectingSync) {
+                const curTok = getActiveToken();
+                if (syncCfg?.codeHash && syncCfg.ownerUserId && curTok && curId !== syncCfg.ownerUserId) {
+                    accountMismatchTicks += 1;
+                    if (accountMismatchTicks >= 3 && !autoDisconnectingSync) {
+                        accountMismatchTicks = 0;
                         autoDisconnectingSync = true;
                         void transport
                             .disconnectSyncCode(false)
@@ -180,11 +191,13 @@ export default plugin<{ jsonStorage: PersistedPluginState }>({
                             });
                     }
                 } else {
-                    const curTok = getActiveToken();
+                    accountMismatchTicks = 0;
                     if (syncCfg?.codeHash && curTok && syncCfg.ownerUserId === curId && syncCfg.originToken !== curTok) {
                         void setSyncConfig({ ...syncCfg, originToken: curTok });
                     }
                 }
+            } else {
+                accountMismatchTicks = 0;
             }
 
             const snap = transport.getSnapshot();
@@ -229,6 +242,7 @@ export default plugin<{ jsonStorage: PersistedPluginState }>({
             tickTimer = null;
         }
         autoDisconnectingSync = false;
+        accountMismatchTicks = 0;
         transport.stop();
         removeProtectionHooks();
         transport.emitChange();

@@ -78,6 +78,7 @@ export class ValencedSwapTransport {
     private syncReconnectTimer: ReturnType<typeof setTimeout> | null = null;
     private syncOpen = false;
     private syncDevices: SyncDevice[] = [];
+    private syncConnectingAt = 0;
     private isApplyingRemoteSync = false;
     private lastSyncEventId: string | null = null;
     private pendingSyncSnapshot: { rev: number; state: SyncPayloadState; originDeviceId: string | null } | null = null;
@@ -101,6 +102,10 @@ export class ValencedSwapTransport {
 
     setIncomingModalHandler(handler: ((req: IncomingSwapRequest) => void) | null): void {
         this.incomingModalHandler = handler;
+    }
+
+    isSyncOperationActive(): boolean {
+        return Boolean(this.isApplyingRemoteSync || this.pendingSyncSnapshot);
     }
 
     getSnapshot() {
@@ -961,6 +966,7 @@ export class ValencedSwapTransport {
 
     disconnectSyncSocket(): void {
         this.clearSyncTimers();
+        this.syncConnectingAt = 0;
         if (this.syncWs) {
             try {
                 this.syncWs.close();
@@ -977,7 +983,11 @@ export class ValencedSwapTransport {
         const cfg = getSyncConfig();
         if (!cfg?.codeHash) return;
         if (this.syncWs && this.syncWs.readyState === WebSocket.OPEN) return;
-        if (this.syncWs && this.syncWs.readyState === WebSocket.CONNECTING) return;
+        if (this.syncWs && this.syncWs.readyState === WebSocket.CONNECTING) {
+            if (this.syncConnectingAt > 0 && Date.now() - this.syncConnectingAt < 15_000) {
+                return;
+            }
+        }
 
         this.disconnectSyncSocket();
         const deviceId = getSyncDeviceId();
@@ -986,9 +996,11 @@ export class ValencedSwapTransport {
 
         const ws = new WebSocket(url);
         this.syncWs = ws;
+        this.syncConnectingAt = Date.now();
 
         ws.onopen = () => {
             if (this.syncWs !== ws) return;
+            this.syncConnectingAt = 0;
             this.syncOpen = true;
             this.syncPingTimer = setInterval(() => {
                 if (this.syncWs === ws && ws.readyState === WebSocket.OPEN) {
@@ -1006,8 +1018,15 @@ export class ValencedSwapTransport {
             void this.handleSyncMessage(raw);
         };
 
+        ws.onerror = () => {
+            if (this.syncWs !== ws) return;
+            this.syncConnectingAt = 0;
+            this.syncOpen = false;
+        };
+
         ws.onclose = () => {
             if (this.syncWs !== ws) return;
+            this.syncConnectingAt = 0;
             this.syncOpen = false;
             this.clearSyncTimers();
             this.syncDevices = [];

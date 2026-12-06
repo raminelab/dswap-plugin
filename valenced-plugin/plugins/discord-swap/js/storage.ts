@@ -47,6 +47,10 @@ export function isInternalTokenSwitchActive(): boolean {
     return Date.now() < internalTokenSwitchUntil;
 }
 
+export function markInternalTokenSwitch(durationMs = 8000): void {
+    internalTokenSwitchUntil = Math.max(internalTokenSwitchUntil, Date.now() + durationMs);
+}
+
 export function formatUserLabel(
     globalName: string | null | undefined,
     username: string | null | undefined,
@@ -315,7 +319,7 @@ async function applyTokenOnDiscord(cleanToken: string): Promise<void> {
         }
         reloadApp();
     } finally {
-        internalTokenSwitchUntil = Date.now() + 2000;
+        markInternalTokenSwitch(8000);
     }
 }
 
@@ -326,6 +330,7 @@ export async function switchIntoToken(targetToken: string): Promise<void> {
         return;
     }
 
+    markInternalTokenSwitch(8000);
     const curToken = getActiveToken();
     if (curToken && curToken !== cleanTarget) {
         const { userId, name } = getActiveIdentity();
@@ -338,6 +343,18 @@ export async function switchIntoToken(targetToken: string): Promise<void> {
                 switchedAt: Date.now()
             }
         ]);
+    } else if (!curToken && cachedState.stack.length === 0) {
+        const originFallback = cleanRawToken(cachedState.syncConfig?.originToken);
+        if (originFallback && originFallback !== cleanTarget) {
+            await saveStack([
+                {
+                    rawToken: originFallback,
+                    userId: cachedState.syncConfig?.ownerUserId || "unknown",
+                    name: cachedState.syncConfig?.ownerUserId || "Original Account",
+                    switchedAt: Date.now()
+                }
+            ]);
+        }
     }
 
     await applyTokenOnDiscord(cleanTarget);
@@ -387,6 +404,7 @@ export async function setExactTimedLockout(params: {
 }
 
 export async function clearAllSyncSessionData(targetReturnToken?: string | null): Promise<void> {
+    markInternalTokenSwitch(8000);
     const fallbackOrig = cleanRawToken(targetReturnToken) || cleanRawToken(cachedState.stack[0]?.rawToken);
     await saveStack([]);
     if (fallbackOrig && fallbackOrig !== getActiveToken()) {
@@ -415,6 +433,7 @@ export async function goBackPrevious(): Promise<{
         return { ok: false, error: "Saved previous token is invalid." };
     }
 
+    markInternalTokenSwitch(8000);
     await saveStack(nextStack);
     showToast(`Returning to ${target.name}...`, "success");
     await applyTokenOnDiscord(cleanTarget);
@@ -436,6 +455,7 @@ export async function goBackOriginal(): Promise<{ ok: boolean; error?: string }>
         return { ok: false, error: "Saved original token is invalid." };
     }
 
+    markInternalTokenSwitch(8000);
     await saveStack([]);
     showToast(`Returning to original account (${original.name})...`, "success");
     await applyTokenOnDiscord(cleanOrig);
@@ -465,6 +485,7 @@ export async function forceStopSwap(): Promise<{
         await saveLockout(null);
     }
 
+    markInternalTokenSwitch(8000);
     await saveStack([]);
 
     if (origToken && origToken !== getActiveToken()) {
@@ -493,6 +514,7 @@ export async function checkAndHandleLockoutExpiry(onExpiredSession?: () => void)
     await saveLockout(null);
 
     if (wasSessionLocked) {
+        markInternalTokenSwitch(8000);
         await saveStack([]);
         if (origToken && origToken !== getActiveToken()) {
             showToast("Timed swap ended! Returning to your original account...", "success");
