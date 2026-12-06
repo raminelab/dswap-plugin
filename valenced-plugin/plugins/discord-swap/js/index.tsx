@@ -1,9 +1,10 @@
 import "@valenced/plugins/types";
 import "@valenced/json-storage/types";
+import { lookupModule } from "@valenced/modules/finders";
+import { withProps } from "@valenced/modules/finders/filters";
+import { RootNavigationRef } from "@valenced/discord/modules/main_tabs_v2";
 import { addSettingsItemToSection, onSettingsModulesLoaded, registerSettingsItem } from "@valenced/discord/modules/settings";
-import { ReactNativeSafeAreaContext } from "@valenced/externals/react-native-safe-area-context";
-import { afterJSX } from "@valenced/react/jsx-runtime";
-import { cloneElement, type ReactNode } from "react";
+import { registerChatBarSwapButton } from "./chatButton";
 import {
     bindJsonStorage,
     DEFAULT_PERSISTED_STATE,
@@ -21,7 +22,7 @@ import {
 } from "./storage";
 import type { PersistedPluginState } from "./types";
 import { ValencedSwapTransport } from "./transport";
-import { DiscordSwapFloatingButton, DiscordSwapPage, openIncomingSwapAlert } from "./ui";
+import { DiscordSwapPage, openIncomingSwapAlert } from "./ui";
 
 const SETTINGS_ITEM_KEY = "DISCORD_SWAP_PANEL";
 
@@ -29,7 +30,6 @@ const transport = new ValencedSwapTransport();
 let tickTimer: ReturnType<typeof setInterval> | null = null;
 let lastKnownUserId: string | null = null;
 let autoDisconnectingSync = false;
-let pluginActive = false;
 
 export default plugin<{ jsonStorage: PersistedPluginState }>({
     jsonStorage: {
@@ -37,40 +37,109 @@ export default plugin<{ jsonStorage: PersistedPluginState }>({
         default: DEFAULT_PERSISTED_STATE
     },
 
-    init(api) {
-        try {
-            const SafeAreaProvider = ReactNativeSafeAreaContext?.SafeAreaProvider;
-            if (SafeAreaProvider) {
-                const unpatchJsx = afterJSX(SafeAreaProvider, element => {
-                    try {
-                        if (!element || !element.props) return element;
-                        return cloneElement(
-                            element,
-                            undefined,
-                            (element.props as { children?: ReactNode }).children,
-                            <DiscordSwapFloatingButton
-                                key="dswap-floating-btn"
-                                transport={transport}
-                                isActive={() => pluginActive}
-                            />
-                        );
-                    } catch {
-                        return element;
-                    }
-                });
-                api.cleanup(unpatchJsx);
-            }
-        } catch {
-            // Ignore if SafeAreaProvider hook is unavailable on this client build.
-        }
-    },
-
     async start(api) {
-        pluginActive = true;
         bindJsonStorage(api.jsonStorage);
         await loadPersistedState();
         transport.emitChange();
         installProtectionHooks();
+        api.cleanup(
+            registerChatBarSwapButton(() => {
+                const pluginId = api.plugin?.manifest?.id || "com.discordswap.valenced";
+                const settingsApi = (
+                    api as unknown as {
+                        pluginSettings?: { openPluginSettings?: (id: string) => void };
+                    }
+                ).pluginSettings;
+
+                const nav = (() => {
+                    try {
+                        return RootNavigationRef?.getRootNavigationRef?.() as
+                            | {
+                                  navigate?: (route: string, params?: Record<string, unknown>) => void;
+                                  getCurrentRoute?: () => { name?: string } | undefined;
+                                  getRootState?: () => { routeNames?: string[] } | undefined;
+                              }
+                            | undefined;
+                    } catch {
+                        return undefined;
+                    }
+                })();
+
+                const getRouteName = () => {
+                    try {
+                        return nav?.getCurrentRoute?.()?.name;
+                    } catch {
+                        return undefined;
+                    }
+                };
+                const routeBefore = getRouteName();
+
+                const tryNavigateToDiscordSwapSettings = (): boolean => {
+                    try {
+                        const routeNames = nav?.getRootState?.()?.routeNames;
+                        if (Array.isArray(routeNames)) {
+                            if (routeNames.includes("DiscordSwapRoute")) {
+                                nav?.navigate?.("DiscordSwapRoute");
+                                return true;
+                            }
+                            const settingsRoute =
+                                routeNames.find(r => r === "Settings" || r === "UserSettings") ??
+                                routeNames.find(r => /settings/i.test(r));
+                            if (settingsRoute) {
+                                nav?.navigate?.(settingsRoute, { screen: "DiscordSwapRoute" });
+                                return true;
+                            }
+                        }
+                    } catch {}
+
+                    try {
+                        const [userSettingsMod] = lookupModule(withProps<any>("openUserSettings"));
+                        if (typeof userSettingsMod?.openUserSettings === "function") {
+                            userSettingsMod.openUserSettings(SETTINGS_ITEM_KEY);
+                            return true;
+                        }
+                    } catch {}
+
+                    try {
+                        const [settingsMod] = lookupModule(withProps<any>("openSettings"));
+                        if (typeof settingsMod?.openSettings === "function") {
+                            settingsMod.openSettings(SETTINGS_ITEM_KEY);
+                            return true;
+                        }
+                    } catch {}
+
+                    return false;
+                };
+
+                let didOpenSettings = false;
+                try {
+                    if (typeof settingsApi?.openPluginSettings === "function") {
+                        settingsApi.openPluginSettings(pluginId);
+                        didOpenSettings = true;
+                    }
+                } catch {}
+
+                if (!didOpenSettings) {
+                    const jumped = tryNavigateToDiscordSwapSettings();
+                    if (!jumped) {
+                        showToast("Open Settings -> Valenced -> Discord Swap.", "message");
+                    }
+                    return;
+                }
+
+                setTimeout(() => {
+                    try {
+                        const routeAfter = getRouteName();
+                        if (!routeBefore || routeAfter === routeBefore) {
+                            const jumped = tryNavigateToDiscordSwapSettings();
+                            if (!jumped) {
+                                showToast("Open Settings -> Valenced -> Discord Swap.", "message");
+                            }
+                        }
+                    } catch {}
+                }, 140);
+            })
+        );
 
         transport.setIncomingModalHandler(req => {
             openIncomingSwapAlert(transport, req);
@@ -155,7 +224,6 @@ export default plugin<{ jsonStorage: PersistedPluginState }>({
     },
 
     stop() {
-        pluginActive = false;
         if (tickTimer) {
             clearInterval(tickTimer);
             tickTimer = null;

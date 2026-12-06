@@ -1,24 +1,21 @@
 import Page from "@valenced/components/Page";
-import { ActionSheetActionCreators, AlertActionCreators } from "@valenced/discord/actions";
+import { AlertActionCreators } from "@valenced/discord/actions";
 import { Design } from "@valenced/discord/design";
-import { RootNavigationRef } from "@valenced/discord/modules/main_tabs_v2";
 import { Clipboard } from "@valenced/externals/react-native-clipboard";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Animated, Dimensions, PanResponder, ScrollView, View } from "react-native";
+import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
+import { Pressable, ScrollView, View } from "react-native";
 import {
     detectCurrentDmTarget,
     getActiveIdentity,
     getIncomingPolicy,
     getLockRecord,
     getSavedSessionCount,
-    getShowFloatingButton,
     getWorkerUrl,
     hasSavedCustomSessions,
     isCooldownActive,
     isSessionLocked,
     openOrCreateDmChannel,
     setIncomingPolicy,
-    setShowFloatingButton,
     setWorkerUrl,
     showToast
 } from "./storage";
@@ -35,8 +32,61 @@ import {
     type SwapMode
 } from "./types";
 
-const { AlertActionButton, AlertModal, Button, Card, Stack, TableRow, TableRowGroup, TableSwitchRow, Text, TextInput } =
+const { AlertActionButton, AlertModal, Button, Card, Stack, TableRowGroup, TableSwitchRow, Text, TextInput } =
     Design;
+
+const SECTION_CARD_STYLE = {
+    padding: 14,
+    borderRadius: 12,
+    backgroundColor: "#232428",
+    borderColor: "#35373c",
+    borderWidth: 1
+};
+
+function SectionCard({ children, accentBorder }: { children: ReactNode; accentBorder?: string }) {
+    return (
+        <Card
+            border="normal"
+            variant="secondary"
+            style={accentBorder ? { ...SECTION_CARD_STYLE, borderColor: accentBorder } : SECTION_CARD_STYLE}
+        >
+            <Stack spacing={10}>{children}</Stack>
+        </Card>
+    );
+}
+
+function StatusPill({
+    text,
+    tone
+}: {
+    text: string;
+    tone: "green" | "red" | "amber" | "blurple" | "muted";
+}) {
+    const palette =
+        tone === "green"
+            ? { bg: "rgba(35, 165, 90, 0.20)", fg: "#3ba55d" }
+            : tone === "red"
+              ? { bg: "rgba(242, 63, 67, 0.20)", fg: "#f23f43" }
+              : tone === "amber"
+                ? { bg: "rgba(240, 178, 50, 0.20)", fg: "#f0b232" }
+                : tone === "blurple"
+                  ? { bg: "rgba(88, 101, 242, 0.24)", fg: "#949cf7" }
+                  : { bg: "rgba(181, 186, 193, 0.14)", fg: "#b5bac1" };
+    return (
+        <View
+            style={{
+                backgroundColor: palette.bg,
+                paddingHorizontal: 8,
+                paddingVertical: 3,
+                borderRadius: 999
+            }}
+        >
+            <Text variant="text-xs/semibold" style={{ color: palette.fg }}>
+                {text}
+            </Text>
+        </View>
+    );
+}
 
 function IncomingAlertContent({
     transport,
@@ -96,10 +146,10 @@ function IncomingAlertContent({
             content={copy.incomingTitle(request.fromName)}
             extraContent={
                 <Stack spacing={8}>
-                    <Text variant="text-sm/normal" color="text-muted">
+                    <Text variant="text-sm/normal" style={{ color: "#b5bac1" }}>
                         {copy.incomingDesc(request.fromName)}
                     </Text>
-                    <Text variant="text-xs/semibold" color="text-warning">
+                    <Text variant="text-xs/semibold" style={{ color: "#f0b232" }}>
                         {lockLine}
                     </Text>
                 </Stack>
@@ -160,7 +210,6 @@ export function DiscordSwapDashboard({ transport }: { transport: ValencedSwapTra
     const [workerInput, setWorkerInput] = useState(() => getWorkerUrl());
     const [syncJoinInput, setSyncJoinInput] = useState("");
     const [syncBusy, setSyncBusy] = useState(false);
-    const [confirmAutoAccept, setConfirmAutoAccept] = useState(false);
 
     useEffect(() => {
         const unsub = transport.subscribe(() => setTick(t => t + 1));
@@ -258,7 +307,7 @@ export function DiscordSwapDashboard({ transport }: { transport: ValencedSwapTra
                 title={`Confirm ${MODE_COPY[mode].label}`}
                 content={MODE_COPY[mode].requestDesc(partnerLabel)}
                 extraContent={
-                    <Text variant="text-xs/normal" color="text-muted">
+                    <Text variant="text-xs/normal" style={{ color: "#b5bac1" }}>
                         {lockNote}
                     </Text>
                 }
@@ -426,6 +475,50 @@ export function DiscordSwapDashboard({ transport }: { transport: ValencedSwapTra
         }
     };
 
+    const handleCopyRoomCode = () => {
+        const code = snap.groupState.roomCode;
+        if (!code) return;
+        try {
+            Clipboard.setString(code);
+            showToast(`Copied room code: ${code}`, "success");
+        } catch {
+            showToast(`Room Code: ${code}`, "message");
+        }
+    };
+
+    const handleConfirmAutoAcceptAlert = () => {
+        const alertKey = `dswap-autoaccept-${Date.now()}`;
+        AlertActionCreators.openAlert(
+            alertKey,
+            <AlertModal
+                title="Enable Auto-Accept?"
+                content="Incoming Swap and Possess requests will be accepted automatically without asking for confirmation."
+                actions={
+                    <>
+                        <AlertActionButton
+                            variant="destructive"
+                            text="Enable Auto-Accept"
+                            onPress={() => {
+                                AlertActionCreators.dismissAlert(alertKey);
+                                void setIncomingPolicy({ autoAccept: true, autoReject: false }).then(() => {
+                                    transport.emitChange();
+                                    showToast("Auto-Accept enabled.", "success");
+                                });
+                            }}
+                        />
+                        <AlertActionButton
+                            variant="secondary"
+                            text="Cancel"
+                            onPress={() => AlertActionCreators.dismissAlert(alertKey)}
+                        />
+                    </>
+                }
+            />,
+            undefined,
+            { dismissable: true }
+        );
+    };
+
     const otherOnlineUsers = onlineUsers.filter(u => u.userId !== identity.userId);
     const filteredOnlineUsers = onlineSearch.trim()
         ? otherOnlineUsers.filter(
@@ -435,265 +528,394 @@ export function DiscordSwapDashboard({ transport }: { transport: ValencedSwapTra
           )
         : otherOnlineUsers;
 
-    return (
-        <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 40 }}>
-            <Stack spacing={12}>
-                {/* Header & Active Account */}
-                <Card border="normal" variant="secondary" style={{ padding: 12 }}>
-                    <Stack spacing={8}>
-                        <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-                            <Text variant="heading-md/bold">Discord Swap v3.2.0</Text>
-                            <Text
-                                variant="text-xs/semibold"
-                                color={snap.inboxConnected ? "text-positive" : "text-danger"}
-                            >
-                                {snap.inboxConnected ? "Inbox Ready" : "Reconnecting..."}
-                            </Text>
-                        </View>
+    const isCustomWorkerUrl = workerInput.trim() !== "" && workerInput.trim() !== DEFAULT_WORKER_URL;
 
-                        <View>
-                            <Text variant="eyebrow" color="text-muted">
+    return (
+        <ScrollView
+            style={{ flex: 1 }}
+            contentContainerStyle={{ padding: 14, paddingBottom: 36 }}
+            keyboardShouldPersistTaps="handled"
+            showsVerticalScrollIndicator={false}
+        >
+            <Stack spacing={12}>
+                {/* Header & Active Session Summary */}
+                <SectionCard>
+                    <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 1 }}>
+                            <Text variant="heading-md/bold" style={{ color: "#ffffff" }}>
+                                Discord Swap
+                            </Text>
+                            <StatusPill text="v3.2.0" tone="blurple" />
+                        </View>
+                        <StatusPill
+                            text={snap.inboxConnected ? "Inbox Ready" : "Connecting"}
+                            tone={snap.inboxConnected ? "green" : "amber"}
+                        />
+                    </View>
+
+                    <View
+                        style={{
+                            backgroundColor: "#1a1b1e",
+                            borderRadius: 10,
+                            padding: 10,
+                            borderWidth: 1,
+                            borderColor: "#2e3035",
+                            gap: 4
+                        }}
+                    >
+                        <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                            <Text variant="eyebrow" style={{ color: "#949ba4" }}>
                                 Active Account
                             </Text>
-                            <Text variant="text-md/semibold">{identity.name}</Text>
-                            <Text variant="text-xs/normal" color="text-muted">
-                                {identity.userId ? `ID: ${identity.userId}` : "No active session"}
-                                {hasCustomTokens ? ` · ${savedCount} session(s) in stack` : ""}
-                            </Text>
+                            {hasCustomTokens && <StatusPill text={`${savedCount} in stack`} tone="blurple" />}
                         </View>
+                        <Text variant="text-md/semibold" style={{ color: "#ffffff" }}>
+                            {identity.name}
+                        </Text>
+                        <Text variant="text-xs/normal" style={{ color: "#949ba4" }}>
+                            {identity.userId ? `User ID: ${identity.userId}` : "No active session"}
+                        </Text>
+                    </View>
 
-                        {snap.syncState.paired && (
-                            <Text
-                                variant="text-xs/semibold"
-                                color={snap.syncState.connected ? "text-positive" : "text-warning"}
-                            >
-                                Multi-Device Sync:{" "}
-                                {snap.syncState.connected
-                                    ? `Synced (${snap.syncState.deviceCount} device${snap.syncState.deviceCount === 1 ? "" : "s"})`
-                                    : "Reconnecting..."}
+                    {snap.syncState.paired && (
+                        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                            <Text variant="text-xs/semibold" style={{ color: "#b5bac1" }}>
+                                Multi-Device Sync
                             </Text>
-                        )}
+                            <StatusPill
+                                text={
+                                    snap.syncState.connected
+                                        ? `Synced (${snap.syncState.deviceCount})`
+                                        : "Reconnecting..."
+                                }
+                                tone={snap.syncState.connected ? "green" : "amber"}
+                            />
+                        </View>
+                    )}
 
-                        {locked && lockRecord && (
-                            <Text variant="text-xs/semibold" color="text-danger">
+                    {locked && lockRecord && (
+                        <View
+                            style={{
+                                backgroundColor: "rgba(242, 63, 67, 0.14)",
+                                borderRadius: 8,
+                                padding: 8,
+                                borderWidth: 1,
+                                borderColor: "rgba(242, 63, 67, 0.4)"
+                            }}
+                        >
+                            <Text variant="text-xs/semibold" style={{ color: "#f23f43" }}>
                                 Timed Lockout active: {formatRemainingTime(lockRecord.lockedUntil - now)} left
                             </Text>
-                        )}
+                        </View>
+                    )}
 
-                        {!locked && cooldown && lockRecord && (
-                            <Text variant="text-xs/semibold" color="text-warning">
+                    {!locked && cooldown && lockRecord && (
+                        <View
+                            style={{
+                                backgroundColor: "rgba(240, 178, 50, 0.14)",
+                                borderRadius: 8,
+                                padding: 8,
+                                borderWidth: 1,
+                                borderColor: "rgba(240, 178, 50, 0.4)"
+                            }}
+                        >
+                            <Text variant="text-xs/semibold" style={{ color: "#f0b232" }}>
                                 Cooldown active: {formatRemainingTime(lockRecord.lockedUntil - now)} left
                             </Text>
-                        )}
+                        </View>
+                    )}
 
-                        {(hasCustomTokens || locked) && (
-                            <Stack direction="horizontal" spacing={8} style={{ flexWrap: "wrap" }}>
-                                {!locked && hasCustomTokens && (
-                                    <>
-                                        <Button
-                                            size="sm"
-                                            variant="primary"
-                                            text="Back (Previous)"
-                                            onPress={() =>
-                                                void transport
-                                                    .performLocalGoBackPrevious()
-                                                    .then(r => !r.ok && r.error && showToast(r.error, "failure"))
-                                            }
-                                        />
-                                        <Button
-                                            size="sm"
-                                            variant="secondary"
-                                            text="Back (Original)"
-                                            onPress={() =>
-                                                void transport
-                                                    .performLocalGoBackOriginal()
-                                                    .then(r => !r.ok && r.error && showToast(r.error, "failure"))
-                                            }
-                                        />
-                                    </>
-                                )}
-                                {locked && (
+                    {(hasCustomTokens || locked) && (
+                        <Stack direction="horizontal" spacing={8}>
+                            {!locked && hasCustomTokens && (
+                                <>
                                     <Button
+                                        grow
                                         size="sm"
-                                        variant="destructive"
-                                        text="Force Stop & Return"
-                                        onPress={() => void transport.performLocalForceStop()}
+                                        variant="primary"
+                                        text="Back (Previous)"
+                                        onPress={() =>
+                                            void transport
+                                                .performLocalGoBackPrevious()
+                                                .then(r => !r.ok && r.error && showToast(r.error, "failure"))
+                                        }
                                     />
-                                )}
-                            </Stack>
-                        )}
-                    </Stack>
-                </Card>
+                                    <Button
+                                        grow
+                                        size="sm"
+                                        variant="secondary"
+                                        text="Back (Original)"
+                                        onPress={() =>
+                                            void transport
+                                                .performLocalGoBackOriginal()
+                                                .then(r => !r.ok && r.error && showToast(r.error, "failure"))
+                                        }
+                                    />
+                                </>
+                            )}
+                            {locked && (
+                                <Button
+                                    grow
+                                    size="sm"
+                                    variant="destructive"
+                                    text="Force Stop & Return"
+                                    onPress={() => void transport.performLocalForceStop()}
+                                />
+                            )}
+                        </Stack>
+                    )}
+                </SectionCard>
 
                 {/* Pending Incoming Alerts */}
                 {snap.pendingIncomingList.map(req => (
-                    <Card key={req.reqId} border="strong" variant="primary" style={{ padding: 12 }}>
-                        <Stack spacing={8}>
-                            <Text variant="text-sm/semibold">
-                                Pending {MODE_COPY[req.mode].noun} from {req.fromName} (
-                                {Math.max(0, Math.ceil((req.expiresAt - now) / 1000))}s)
+                    <SectionCard key={req.reqId} accentBorder="#5865f2">
+                        <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                            <Text variant="text-sm/semibold" style={{ color: "#ffffff", flex: 1 }}>
+                                Incoming {MODE_COPY[req.mode].noun} from {req.fromName}
                             </Text>
-                            <Button
-                                size="sm"
-                                variant="primary"
-                                text="Respond"
-                                onPress={() => openIncomingSwapAlert(transport, req)}
+                            <StatusPill
+                                text={`${Math.max(0, Math.ceil((req.expiresAt - now) / 1000))}s`}
+                                tone="amber"
                             />
-                        </Stack>
-                    </Card>
+                        </View>
+                        <Button
+                            size="sm"
+                            variant="primary"
+                            text="Respond"
+                            onPress={() => openIncomingSwapAlert(transport, req)}
+                        />
+                    </SectionCard>
                 ))}
 
                 {snap.banner && (
-                    <Card border="faint" variant="secondary" style={{ padding: 10 }}>
+                    <View
+                        style={{
+                            backgroundColor:
+                                snap.banner.kind === "error"
+                                    ? "rgba(242, 63, 67, 0.14)"
+                                    : snap.banner.kind === "success"
+                                      ? "rgba(35, 165, 90, 0.14)"
+                                      : "rgba(88, 101, 242, 0.14)",
+                            borderRadius: 10,
+                            padding: 10,
+                            borderWidth: 1,
+                            borderColor:
+                                snap.banner.kind === "error"
+                                    ? "rgba(242, 63, 67, 0.35)"
+                                    : snap.banner.kind === "success"
+                                      ? "rgba(35, 165, 90, 0.35)"
+                                      : "rgba(88, 101, 242, 0.35)"
+                        }}
+                    >
                         <Text
                             variant="text-xs/semibold"
-                            color={
-                                snap.banner.kind === "error"
-                                    ? "text-danger"
-                                    : snap.banner.kind === "success"
-                                      ? "text-positive"
-                                      : "text-normal"
-                            }
+                            style={{
+                                color:
+                                    snap.banner.kind === "error"
+                                        ? "#f23f43"
+                                        : snap.banner.kind === "success"
+                                          ? "#3ba55d"
+                                          : "#f2f3f5"
+                            }}
                         >
                             {snap.banner.text}
                         </Text>
-                    </Card>
+                    </View>
                 )}
 
-                {/* Navigation Tabs */}
-                <Stack direction="horizontal" spacing={6}>
+                {/* Segmented Pill Navigation Bar */}
+                <View
+                    style={{
+                        flexDirection: "row",
+                        backgroundColor: "#1a1b1e",
+                        borderRadius: 10,
+                        padding: 4,
+                        borderWidth: 1,
+                        borderColor: "#313338",
+                        gap: 4
+                    }}
+                >
                     {(
                         [
-                            { id: "solo", label: "1-on-1" },
+                            { id: "solo", label: "Solo" },
                             { id: "online", label: `Online (${otherOnlineUsers.length})` },
-                            { id: "group", label: snap.groupState.roomCode ? "Group*" : "Group" },
+                            { id: "group", label: snap.groupState.roomCode ? "Group •" : "Group" },
                             { id: "settings", label: "Settings" }
                         ] as const
-                    ).map(item => (
-                        <Button
-                            key={item.id}
-                            grow
-                            size="sm"
-                            variant={tab === item.id ? "primary" : "secondary"}
-                            text={item.label}
-                            onPress={() => setTab(item.id)}
-                        />
-                    ))}
-                </Stack>
+                    ).map(item => {
+                        const active = tab === item.id;
+                        return (
+                            <Pressable
+                                key={item.id}
+                                onPress={() => setTab(item.id)}
+                                style={{
+                                    flex: 1,
+                                    height: 34,
+                                    borderRadius: 7,
+                                    backgroundColor: active ? "#5865f2" : "transparent",
+                                    justifyContent: "center",
+                                    alignItems: "center",
+                                    paddingHorizontal: 4
+                                }}
+                            >
+                                <Text
+                                    variant="text-xs/semibold"
+                                    numberOfLines={1}
+                                    style={{ color: active ? "#ffffff" : "#b5bac1" }}
+                                >
+                                    {item.label}
+                                </Text>
+                            </Pressable>
+                        );
+                    })}
+                </View>
 
-                {/* 1-on-1 Tab */}
+                {/* Solo Tab */}
                 {tab === "solo" && (
                     <Stack spacing={12}>
-                        <Card border="normal" variant="secondary" style={{ padding: 12 }}>
-                            <Stack spacing={8}>
-                                <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-                                    <Text variant="eyebrow">Target Partner</Text>
-                                    <Text
-                                        variant="text-xs/semibold"
-                                        color={
-                                            partnerOnline === true
-                                                ? "text-positive"
-                                                : partnerOnline === false
-                                                  ? "text-danger"
-                                                  : "text-muted"
-                                        }
-                                    >
-                                        {checkingOnline
+                        <SectionCard>
+                            <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                                <Text variant="eyebrow" style={{ color: "#ffffff" }}>
+                                    Target Partner
+                                </Text>
+                                <StatusPill
+                                    text={
+                                        checkingOnline
                                             ? "Checking..."
                                             : partnerOnline === true
                                               ? "Online"
                                               : partnerOnline === false
                                                 ? "Offline"
-                                                : "Unknown"}
-                                    </Text>
-                                </View>
-
-                                <TextInput
-                                    label="Target User ID"
-                                    placeholder="Discord User ID (15-22 digits)"
-                                    value={targetId}
-                                    onChange={val => {
-                                        setTargetId(val);
-                                        setPartnerOnline(null);
-                                    }}
+                                                : "Unknown"
+                                    }
+                                    tone={
+                                        checkingOnline
+                                            ? "amber"
+                                            : partnerOnline === true
+                                              ? "green"
+                                              : partnerOnline === false
+                                                ? "red"
+                                                : "muted"
+                                    }
                                 />
+                            </View>
 
-                                <TextInput
-                                    label="Partner Label (Optional)"
-                                    placeholder="DisplayName (username)"
-                                    value={targetName}
-                                    onChange={setTargetName}
+                            <TextInput
+                                label="Target User ID"
+                                placeholder="Discord User ID (15-22 digits)"
+                                value={targetId}
+                                clearable
+                                onClear={() => {
+                                    setTargetId("");
+                                    setPartnerOnline(null);
+                                }}
+                                onChange={val => {
+                                    setTargetId(val);
+                                    setPartnerOnline(null);
+                                }}
+                            />
+
+                            <TextInput
+                                label="Partner Label (Optional)"
+                                placeholder="DisplayName (username)"
+                                value={targetName}
+                                clearable
+                                onClear={() => setTargetName("")}
+                                onChange={setTargetName}
+                            />
+
+                            <Stack direction="horizontal" spacing={8}>
+                                <Button
+                                    grow
+                                    size="sm"
+                                    variant="secondary"
+                                    text="Detect Active DM"
+                                    onPress={handleUseCurrentDm}
                                 />
-
-                                <Stack direction="horizontal" spacing={8}>
-                                    <Button
-                                        grow
-                                        size="sm"
-                                        variant="secondary"
-                                        text="Detect Active DM"
-                                        onPress={handleUseCurrentDm}
-                                    />
-                                    <Button
-                                        grow
-                                        size="sm"
-                                        variant="secondary"
-                                        text="Check Status"
-                                        disabled={checkingOnline}
-                                        onPress={() => void refreshStatus(targetId)}
-                                    />
-                                </Stack>
-                            </Stack>
-                        </Card>
-
-                        <Card border="normal" variant="secondary" style={{ padding: 12 }}>
-                            <Stack spacing={8}>
-                                <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-                                    <Text variant="eyebrow">Timed Lockout</Text>
-                                    <Text variant="text-xs/semibold" color="text-muted">
-                                        {effectiveLockMinutes > 0 ? `${effectiveLockMinutes}m lock` : "No Timer"}
-                                    </Text>
-                                </View>
-                                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                                    {LOCK_PRESETS.map(p => {
-                                        const active = customMinutes.trim() === "" && lockMinutes === p.minutes;
-                                        return (
-                                            <Button
-                                                key={p.minutes}
-                                                size="sm"
-                                                variant={active ? "primary" : "secondary"}
-                                                text={p.label}
-                                                onPress={() => {
-                                                    setLockMinutes(p.minutes);
-                                                    setCustomMinutes("");
-                                                }}
-                                            />
-                                        );
-                                    })}
-                                </View>
-                                <TextInput
-                                    label="Custom Minutes (1 - 1440)"
-                                    placeholder="Leave empty for preset"
-                                    value={customMinutes}
-                                    onChange={setCustomMinutes}
+                                <Button
+                                    grow
+                                    size="sm"
+                                    variant="secondary"
+                                    text="Check Status"
+                                    disabled={checkingOnline}
+                                    onPress={() => void refreshStatus(targetId)}
                                 />
                             </Stack>
-                        </Card>
+                        </SectionCard>
+
+                        <SectionCard>
+                            <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                                <Text variant="eyebrow" style={{ color: "#ffffff" }}>
+                                    Timed Lockout
+                                </Text>
+                                <StatusPill
+                                    text={effectiveLockMinutes > 0 ? `${effectiveLockMinutes}m lock` : "No Timer"}
+                                    tone={effectiveLockMinutes > 0 ? "amber" : "muted"}
+                                />
+                            </View>
+
+                            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                                {LOCK_PRESETS.map(p => {
+                                    const active = customMinutes.trim() === "" && lockMinutes === p.minutes;
+                                    return (
+                                        <Pressable
+                                            key={p.minutes}
+                                            onPress={() => {
+                                                setLockMinutes(p.minutes);
+                                                setCustomMinutes("");
+                                            }}
+                                            style={{
+                                                flexBasis: "31%",
+                                                flexGrow: 1,
+                                                height: 34,
+                                                borderRadius: 8,
+                                                backgroundColor: active ? "#5865f2" : "#1a1b1e",
+                                                borderWidth: 1,
+                                                borderColor: active ? "#5865f2" : "#35373c",
+                                                justifyContent: "center",
+                                                alignItems: "center"
+                                            }}
+                                        >
+                                            <Text
+                                                variant="text-xs/semibold"
+                                                numberOfLines={1}
+                                                style={{ color: active ? "#ffffff" : "#b5bac1" }}
+                                            >
+                                                {p.label}
+                                            </Text>
+                                        </Pressable>
+                                    );
+                                })}
+                            </View>
+
+                            <TextInput
+                                label="Custom Minutes (1 - 1440)"
+                                placeholder="Leave empty to use preset"
+                                value={customMinutes}
+                                clearable
+                                onClear={() => setCustomMinutes("")}
+                                onChange={setCustomMinutes}
+                            />
+                        </SectionCard>
 
                         {snap.outgoingRequest && (
-                            <Card border="strong" variant="secondary" style={{ padding: 12 }}>
-                                <Stack spacing={8}>
-                                    <Text variant="text-sm/semibold">
-                                        Waiting for {snap.outgoingRequest.targetName} (
-                                        {Math.max(0, Math.ceil((snap.outgoingRequest.expiresAt - now) / 1000))}s)
+                            <SectionCard accentBorder="#f0b232">
+                                <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                                    <Text variant="text-sm/semibold" style={{ color: "#ffffff", flex: 1 }}>
+                                        Waiting for {snap.outgoingRequest.targetName}
                                     </Text>
-                                    <Button
-                                        size="sm"
-                                        variant="destructive"
-                                        text="Cancel Request"
-                                        onPress={() => transport.cancelOutgoingRequest()}
+                                    <StatusPill
+                                        text={`${Math.max(0, Math.ceil((snap.outgoingRequest.expiresAt - now) / 1000))}s`}
+                                        tone="amber"
                                     />
-                                </Stack>
-                            </Card>
+                                </View>
+                                <Button
+                                    size="sm"
+                                    variant="destructive"
+                                    text="Cancel Request"
+                                    onPress={() => transport.cancelOutgoingRequest()}
+                                />
+                            </SectionCard>
                         )}
 
                         <Stack spacing={8}>
@@ -725,36 +947,64 @@ export function DiscordSwapDashboard({ transport }: { transport: ValencedSwapTra
 
                 {/* Online Tab */}
                 {tab === "online" && (
-                    <Stack spacing={10}>
-                        <Stack direction="horizontal" spacing={8}>
-                            <View style={{ flex: 1 }}>
-                                <TextInput
-                                    placeholder="Search DisplayName, username, or ID..."
-                                    value={onlineSearch}
-                                    onChange={setOnlineSearch}
+                    <Stack spacing={12}>
+                        <SectionCard>
+                            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                                <View style={{ flex: 1 }}>
+                                    <TextInput
+                                        placeholder="Search DisplayName, username, or ID..."
+                                        value={onlineSearch}
+                                        clearable
+                                        onClear={() => setOnlineSearch("")}
+                                        onChange={setOnlineSearch}
+                                    />
+                                </View>
+                                <Button
+                                    size="sm"
+                                    variant="secondary"
+                                    text="Refresh"
+                                    onPress={() => void refreshOnlineDirectory()}
                                 />
                             </View>
-                            <Button size="sm" variant="secondary" text="Refresh" onPress={() => void refreshOnlineDirectory()} />
-                        </Stack>
 
-                        {onlineError ? (
-                            <Text variant="text-sm/normal" color="text-danger">
-                                {onlineError}
-                            </Text>
-                        ) : filteredOnlineUsers.length === 0 ? (
-                            <Text variant="text-sm/normal" color="text-muted">
-                                {otherOnlineUsers.length === 0
-                                    ? "No other users are currently online on this Worker."
-                                    : "No online users match your search."}
-                            </Text>
-                        ) : (
-                            <TableRowGroup title="Connected Users">
-                                {filteredOnlineUsers.map(u => (
-                                    <TableRow
-                                        key={u.userId}
-                                        label={u.name || "Discord User"}
-                                        subLabel={u.userId}
-                                        trailing={
+                            {onlineError ? (
+                                <Text variant="text-sm/normal" style={{ color: "#f23f43" }}>
+                                    {onlineError}
+                                </Text>
+                            ) : filteredOnlineUsers.length === 0 ? (
+                                <Text variant="text-sm/normal" style={{ color: "#949ba4" }}>
+                                    {otherOnlineUsers.length === 0
+                                        ? "No other users are currently online on this Worker."
+                                        : "No online users match your search."}
+                                </Text>
+                            ) : (
+                                <Stack spacing={8}>
+                                    <Text variant="eyebrow" style={{ color: "#b5bac1" }}>
+                                        Connected Users ({filteredOnlineUsers.length})
+                                    </Text>
+                                    {filteredOnlineUsers.map(u => (
+                                        <View
+                                            key={u.userId}
+                                            style={{
+                                                flexDirection: "row",
+                                                alignItems: "center",
+                                                justifyContent: "space-between",
+                                                backgroundColor: "#1a1b1e",
+                                                borderRadius: 10,
+                                                padding: 10,
+                                                borderWidth: 1,
+                                                borderColor: "#2e3035",
+                                                gap: 8
+                                            }}
+                                        >
+                                            <View style={{ flex: 1 }}>
+                                                <Text variant="text-sm/semibold" numberOfLines={1} style={{ color: "#ffffff" }}>
+                                                    {u.name || "Discord User"}
+                                                </Text>
+                                                <Text variant="text-xs/normal" numberOfLines={1} style={{ color: "#949ba4" }}>
+                                                    {u.userId}
+                                                </Text>
+                                            </View>
                                             <Button
                                                 size="sm"
                                                 variant="primary"
@@ -762,11 +1012,11 @@ export function DiscordSwapDashboard({ transport }: { transport: ValencedSwapTra
                                                 disabled={Boolean(openingDmUserId)}
                                                 onPress={() => void handleOpenDmFromOnline(u)}
                                             />
-                                        }
-                                    />
-                                ))}
-                            </TableRowGroup>
-                        )}
+                                        </View>
+                                    ))}
+                                </Stack>
+                            )}
+                        </SectionCard>
                     </Stack>
                 )}
 
@@ -774,33 +1024,57 @@ export function DiscordSwapDashboard({ transport }: { transport: ValencedSwapTra
                 {tab === "group" &&
                     (snap.groupState.roomCode ? (
                         <Stack spacing={12}>
-                            <Card border="normal" variant="secondary" style={{ padding: 12 }}>
-                                <Stack spacing={8}>
-                                    <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-                                        <View>
-                                            <Text variant="eyebrow" color="text-muted">
-                                                Room Code
-                                            </Text>
-                                            <Text variant="heading-lg/bold">{snap.groupState.roomCode}</Text>
-                                        </View>
+                            <SectionCard>
+                                <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                                    <View>
+                                        <Text variant="eyebrow" style={{ color: "#949ba4" }}>
+                                            Room Code
+                                        </Text>
+                                        <Text variant="heading-lg/bold" style={{ color: "#ffffff" }}>
+                                            {snap.groupState.roomCode}
+                                        </Text>
+                                    </View>
+                                    <Stack direction="horizontal" spacing={8}>
+                                        <Button size="sm" variant="secondary" text="Copy" onPress={handleCopyRoomCode} />
                                         <Button
                                             size="sm"
-                                            variant="secondary"
-                                            text="Leave Room"
+                                            variant="destructive"
+                                            text="Leave"
                                             onPress={() => transport.leaveGroupRoom()}
                                         />
-                                    </View>
+                                    </Stack>
+                                </View>
 
-                                    <Text variant="eyebrow" color="text-muted">
-                                        Members ({snap.groupState.members.length})
-                                    </Text>
+                                <View style={{ height: 1, backgroundColor: "#313338" }} />
+
+                                <Text variant="eyebrow" style={{ color: "#b5bac1" }}>
+                                    Members ({snap.groupState.members.length})
+                                </Text>
+                                <Stack spacing={6}>
                                     {snap.groupState.members.map(m => (
-                                        <Text key={m.userId} variant="text-sm/semibold">
-                                            • {m.name} {m.isHost ? "(Host)" : ""} {m.userId === identity.userId ? "[You]" : ""}
-                                        </Text>
+                                        <View
+                                            key={m.userId}
+                                            style={{
+                                                flexDirection: "row",
+                                                alignItems: "center",
+                                                justifyContent: "space-between",
+                                                backgroundColor: "#1a1b1e",
+                                                borderRadius: 8,
+                                                paddingHorizontal: 10,
+                                                paddingVertical: 8
+                                            }}
+                                        >
+                                            <Text variant="text-sm/semibold" style={{ color: "#f2f3f5" }}>
+                                                {m.name}
+                                            </Text>
+                                            <View style={{ flexDirection: "row", gap: 6 }}>
+                                                {m.isHost && <StatusPill text="Host" tone="blurple" />}
+                                                {m.userId === identity.userId && <StatusPill text="You" tone="green" />}
+                                            </View>
+                                        </View>
                                     ))}
                                 </Stack>
-                            </Card>
+                            </SectionCard>
 
                             {snap.groupState.isHost && (
                                 <Button
@@ -812,168 +1086,186 @@ export function DiscordSwapDashboard({ transport }: { transport: ValencedSwapTra
                             )}
                         </Stack>
                     ) : (
-                        <Card border="normal" variant="secondary" style={{ padding: 12 }}>
-                            <Stack spacing={10}>
-                                <Text variant="eyebrow">Group Swap Room</Text>
-                                <Text variant="text-xs/normal" color="text-muted">
-                                    Create a room or join with a code to randomly swap Discord accounts among 2+ users.
-                                </Text>
-                                <Button
-                                    variant="primary"
-                                    text="Create Room"
-                                    disabled={busyAction || locked || cooldown}
-                                    onPress={() => void handleCreateRoom()}
-                                />
-                                <TextInput
-                                    label="Join Room Code"
-                                    placeholder="e.g. K7M9X4"
-                                    value={joinCodeInput}
-                                    onChange={setJoinCodeInput}
-                                />
-                                <Button
-                                    variant="secondary"
-                                    text="Join Room"
-                                    disabled={busyAction || locked || cooldown || joinCodeInput.trim().length < 3}
-                                    onPress={() => void handleJoinRoom()}
-                                />
-                            </Stack>
-                        </Card>
+                        <SectionCard>
+                            <Text variant="eyebrow" style={{ color: "#ffffff" }}>
+                                Group Swap Room
+                            </Text>
+                            <Text variant="text-xs/normal" style={{ color: "#949ba4" }}>
+                                Create a room or join with a code to randomly swap Discord accounts among 2+ users.
+                            </Text>
+                            <Button
+                                variant="primary"
+                                text="Create Room"
+                                disabled={busyAction || locked || cooldown}
+                                onPress={() => void handleCreateRoom()}
+                            />
+                            <View style={{ height: 1, backgroundColor: "#313338", marginVertical: 2 }} />
+                            <TextInput
+                                label="Join Existing Room"
+                                placeholder="Room code (e.g. K7M9X4)"
+                                value={joinCodeInput}
+                                clearable
+                                onClear={() => setJoinCodeInput("")}
+                                onChange={setJoinCodeInput}
+                            />
+                            <Button
+                                variant="secondary"
+                                text="Join Room"
+                                disabled={busyAction || locked || cooldown || joinCodeInput.trim().length < 3}
+                                onPress={() => void handleJoinRoom()}
+                            />
+                        </SectionCard>
                     ))}
 
                 {/* Settings Tab */}
                 {tab === "settings" && (
                     <Stack spacing={12}>
-                        <Card border="normal" variant="secondary" style={{ padding: 12 }}>
-                            <Stack spacing={8}>
-                                <Text variant="eyebrow">Worker URL (wss:// or https://)</Text>
-                                <TextInput
-                                    value={workerInput}
-                                    placeholder={DEFAULT_WORKER_URL}
-                                    onChange={setWorkerInput}
+                        <SectionCard>
+                            <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                                <Text variant="eyebrow" style={{ color: "#ffffff" }}>
+                                    Server Connection
+                                </Text>
+                                <StatusPill
+                                    text={isCustomWorkerUrl ? "Custom URL" : "Default"}
+                                    tone={isCustomWorkerUrl ? "blurple" : "muted"}
                                 />
-                                <Stack direction="horizontal" spacing={8}>
-                                    <Button grow size="sm" variant="primary" text="Save URL" onPress={() => void handleSaveWorkerUrl()} />
-                                    <Button
-                                        grow
-                                        size="sm"
-                                        variant="secondary"
-                                        text="Reset Default"
-                                        onPress={() => void handleResetWorkerUrl()}
-                                    />
-                                </Stack>
+                            </View>
+                            <TextInput
+                                label="Relay Worker URL (wss:// or https://)"
+                                value={workerInput}
+                                placeholder={DEFAULT_WORKER_URL}
+                                onChange={setWorkerInput}
+                            />
+                            <Stack direction="horizontal" spacing={8}>
+                                <Button
+                                    grow
+                                    size="sm"
+                                    variant="primary"
+                                    text="Save URL"
+                                    onPress={() => void handleSaveWorkerUrl()}
+                                />
+                                <Button
+                                    grow
+                                    size="sm"
+                                    variant="secondary"
+                                    text="Reset Default"
+                                    onPress={() => void handleResetWorkerUrl()}
+                                />
                             </Stack>
-                        </Card>
+                        </SectionCard>
 
-                        <Card border="normal" variant="secondary" style={{ padding: 12 }}>
-                            <Stack spacing={8}>
-                                <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-                                    <Text variant="eyebrow">Multi-Device Sync</Text>
-                                    <Text
-                                        variant="text-xs/semibold"
-                                        color={
-                                            snap.syncState.paired
-                                                ? snap.syncState.connected
-                                                    ? "text-positive"
-                                                    : "text-warning"
-                                                : "text-muted"
-                                        }
-                                    >
-                                        {snap.syncState.paired
+                        <SectionCard>
+                            <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                                <Text variant="eyebrow" style={{ color: "#ffffff" }}>
+                                    Multi-Device Sync
+                                </Text>
+                                <StatusPill
+                                    text={
+                                        snap.syncState.paired
                                             ? snap.syncState.connected
                                                 ? `Synced (${snap.syncState.deviceCount})`
                                                 : "Reconnecting..."
-                                            : "Not Linked"}
-                                    </Text>
-                                </View>
+                                            : "Not Linked"
+                                    }
+                                    tone={
+                                        snap.syncState.paired
+                                            ? snap.syncState.connected
+                                                ? "green"
+                                                : "amber"
+                                            : "muted"
+                                    }
+                                />
+                            </View>
 
-                                <Text variant="text-xs/normal" color="text-muted">
-                                    Link your Browser, Vencord Desktop, or Valenced Mobile devices using one Sync Code. Switching account via Discord Account Switcher outside Swap automatically disconnects Sync.
-                                </Text>
+                            <Text variant="text-xs/normal" style={{ color: "#949ba4" }}>
+                                Pair Browser, Vencord Desktop, and Valenced Mobile with one Sync Code. Switching account via Discord Account Switcher outside Swap automatically disconnects Sync.
+                            </Text>
 
-                                {!snap.syncState.paired ? (
-                                    <Stack spacing={8}>
+                            {!snap.syncState.paired ? (
+                                <Stack spacing={8}>
+                                    <Button
+                                        variant="primary"
+                                        text={syncBusy ? "Working..." : "Generate Sync Code"}
+                                        disabled={syncBusy}
+                                        onPress={() => void handleCreateSyncCode()}
+                                    />
+                                    <View style={{ height: 1, backgroundColor: "#313338", marginVertical: 2 }} />
+                                    <TextInput
+                                        label="Join Existing Sync Code"
+                                        placeholder="K7M9-X4P2-Q8WN"
+                                        value={syncJoinInput}
+                                        clearable
+                                        onClear={() => setSyncJoinInput("")}
+                                        onChange={setSyncJoinInput}
+                                    />
+                                    <Button
+                                        variant="secondary"
+                                        text="Join Sync Code"
+                                        disabled={syncBusy || !syncJoinInput.trim()}
+                                        onPress={() => void handleJoinSyncCode()}
+                                    />
+                                </Stack>
+                            ) : (
+                                <Stack spacing={8}>
+                                    <View
+                                        style={{
+                                            backgroundColor: "#1a1b1e",
+                                            borderRadius: 10,
+                                            padding: 12,
+                                            borderWidth: 1,
+                                            borderColor: "#2e3035",
+                                            gap: 4
+                                        }}
+                                    >
+                                        <Text variant="eyebrow" style={{ color: "#949ba4" }}>
+                                            Active Sync Code
+                                        </Text>
+                                        <Text variant="heading-md/bold" style={{ color: "#ffffff" }}>
+                                            {snap.syncState.code}
+                                        </Text>
+                                        {snap.syncState.devices.length > 0 && (
+                                            <Text variant="text-xs/normal" style={{ color: "#b5bac1" }}>
+                                                Devices: {snap.syncState.devices.map(d => d.label).join(", ")}
+                                            </Text>
+                                        )}
+                                    </View>
+                                    <Stack direction="horizontal" spacing={8}>
                                         <Button
-                                            variant="primary"
-                                            text={syncBusy ? "Working..." : "Generate Sync Code"}
-                                            disabled={syncBusy}
-                                            onPress={() => void handleCreateSyncCode()}
-                                        />
-                                        <TextInput
-                                            label="Join Existing Sync Code"
-                                            placeholder="K7M9-X4P2-Q8WN"
-                                            value={syncJoinInput}
-                                            onChange={setSyncJoinInput}
-                                        />
-                                        <Button
-                                            variant="secondary"
-                                            text="Join Sync Code"
-                                            disabled={syncBusy || !syncJoinInput.trim()}
-                                            onPress={() => void handleJoinSyncCode()}
-                                        />
-                                    </Stack>
-                                ) : (
-                                    <Stack spacing={8}>
-                                        <Card border="faint" variant="primary" style={{ padding: 10 }}>
-                                            <Text variant="heading-md/bold">{snap.syncState.code}</Text>
-                                            {snap.syncState.devices.length > 0 && (
-                                                <Text variant="text-xs/normal" color="text-muted">
-                                                    Connected: {snap.syncState.devices.map(d => d.label).join(", ")}
-                                                </Text>
-                                            )}
-                                        </Card>
-                                        <Stack direction="horizontal" spacing={8}>
-                                            <Button
-                                                grow
-                                                size="sm"
-                                                variant="secondary"
-                                                text="Copy Code"
-                                                onPress={handleCopySyncCode}
-                                            />
-                                            <Button
-                                                grow
-                                                size="sm"
-                                                variant="secondary"
-                                                text="Disconnect"
-                                                disabled={syncBusy}
-                                                onPress={() => void handleDisconnectSync(false)}
-                                            />
-                                        </Stack>
-                                        <Button
+                                            grow
                                             size="sm"
-                                            variant="destructive"
-                                            text="Revoke Code"
+                                            variant="secondary"
+                                            text="Copy Code"
+                                            onPress={handleCopySyncCode}
+                                        />
+                                        <Button
+                                            grow
+                                            size="sm"
+                                            variant="secondary"
+                                            text="Disconnect"
                                             disabled={syncBusy}
-                                            onPress={() => void handleDisconnectSync(true)}
+                                            onPress={() => void handleDisconnectSync(false)}
                                         />
                                     </Stack>
-                                )}
-                            </Stack>
-                        </Card>
+                                    <Button
+                                        size="sm"
+                                        variant="destructive"
+                                        text="Revoke Code"
+                                        disabled={syncBusy}
+                                        onPress={() => void handleDisconnectSync(true)}
+                                    />
+                                </Stack>
+                            )}
+                        </SectionCard>
 
-                        <TableRowGroup title="Display & Requests Policy">
-                            <TableSwitchRow
-                                label="Floating Icon Button"
-                                subLabel="Show compact draggable icon button on screen for quick access."
-                                value={getShowFloatingButton()}
-                                onValueChange={checked => {
-                                    void setShowFloatingButton(checked).then(() => {
-                                        transport.emitChange();
-                                        showToast(
-                                            checked ? "Floating icon button enabled." : "Floating icon button hidden.",
-                                            "message"
-                                        );
-                                    });
-                                }}
-                            />
+                        <TableRowGroup title="Requests Policy">
                             <TableSwitchRow
                                 label="Auto-Accept Requests"
                                 subLabel="Automatically accept incoming Swap/Possess requests."
                                 value={policy.autoAccept}
                                 onValueChange={checked => {
                                     if (checked) {
-                                        setConfirmAutoAccept(true);
+                                        handleConfirmAutoAcceptAlert();
                                     } else {
-                                        setConfirmAutoAccept(false);
                                         void setIncomingPolicy({ autoAccept: false }).then(() => {
                                             transport.emitChange();
                                             showToast("Auto-Accept disabled.", "message");
@@ -986,7 +1278,6 @@ export function DiscordSwapDashboard({ transport }: { transport: ValencedSwapTra
                                 subLabel="Automatically decline all incoming requests."
                                 value={policy.autoReject}
                                 onValueChange={checked => {
-                                    setConfirmAutoAccept(false);
                                     void setIncomingPolicy({
                                         autoReject: checked,
                                         autoAccept: checked ? false : policy.autoAccept
@@ -997,38 +1288,6 @@ export function DiscordSwapDashboard({ transport }: { transport: ValencedSwapTra
                                 }}
                             />
                         </TableRowGroup>
-
-                        {confirmAutoAccept && (
-                            <Card border="strong" variant="primary" style={{ padding: 12 }}>
-                                <Stack spacing={8}>
-                                    <Text variant="text-xs/semibold" color="text-warning">
-                                        Warning: Auto-Accept immediately exchanges sessions without confirmation. Enable?
-                                    </Text>
-                                    <Stack direction="horizontal" spacing={8}>
-                                        <Button
-                                            grow
-                                            size="sm"
-                                            variant="destructive"
-                                            text="Enable Auto-Accept"
-                                            onPress={() => {
-                                                setConfirmAutoAccept(false);
-                                                void setIncomingPolicy({ autoAccept: true, autoReject: false }).then(() => {
-                                                    transport.emitChange();
-                                                    showToast("Auto-Accept enabled.", "success");
-                                                });
-                                            }}
-                                        />
-                                        <Button
-                                            grow
-                                            size="sm"
-                                            variant="secondary"
-                                            text="Cancel"
-                                            onPress={() => setConfirmAutoAccept(false)}
-                                        />
-                                    </Stack>
-                                </Stack>
-                            </Card>
-                        )}
                     </Stack>
                 )}
             </Stack>
@@ -1041,223 +1300,5 @@ export function DiscordSwapPage({ transport }: { transport: ValencedSwapTranspor
         <Page>
             <DiscordSwapDashboard transport={transport} />
         </Page>
-    );
-}
-
-function DiscordSwapActionSheet({ transport }: { transport: ValencedSwapTransport }) {
-    const { ActionSheet, BottomSheetTitleHeader } = Design;
-    const sheetMaxHeight = Math.max(420, Math.round(Dimensions.get("window").height * 0.72));
-    return (
-        <ActionSheet scrollable={false} startExpanded>
-            <BottomSheetTitleHeader
-                title="Discord Swap v3.2.0"
-                trailing={
-                    <Button
-                        size="sm"
-                        variant="secondary"
-                        text="Close"
-                        onPress={() => ActionSheetActionCreators.hideActionSheet("discord-swap-sheet")}
-                    />
-                }
-            />
-            <View style={{ maxHeight: sheetMaxHeight }}>
-                <DiscordSwapDashboard transport={transport} />
-            </View>
-        </ActionSheet>
-    );
-}
-
-export function openDashboardSheet(transport: ValencedSwapTransport): void {
-    try {
-        if (typeof ActionSheetActionCreators?.openLazy === "function") {
-            ActionSheetActionCreators.openLazy(
-                Promise.resolve({ default: DiscordSwapActionSheet }),
-                "discord-swap-sheet",
-                { transport },
-                "replaceAll"
-            );
-            return;
-        }
-    } catch {
-        // Fallback to navigation route below.
-    }
-
-    try {
-        const nav = RootNavigationRef?.getRootNavigationRef?.();
-        nav?.navigate?.("DiscordSwapRoute" as never);
-    } catch {
-        showToast("Open Discord Swap via Settings -> Valenced -> Plugins.", "message");
-    }
-}
-
-function SwapArrowIcon() {
-    return (
-        <View style={{ width: 22, height: 22, justifyContent: "center", alignItems: "center" }}>
-            {/* Top arrow pointing right */}
-            <View style={{ width: 16, height: 8, justifyContent: "center", marginBottom: 1 }}>
-                <View style={{ width: 12, height: 2.2, borderRadius: 1.5, backgroundColor: "#ffffff" }} />
-                <View
-                    style={{
-                        position: "absolute",
-                        right: 1,
-                        width: 6,
-                        height: 6,
-                        borderTopWidth: 2.2,
-                        borderRightWidth: 2.2,
-                        borderColor: "#ffffff",
-                        transform: [{ rotate: "45deg" }]
-                    }}
-                />
-            </View>
-            {/* Bottom arrow pointing left */}
-            <View style={{ width: 16, height: 8, justifyContent: "center", alignItems: "flex-end", marginTop: 1 }}>
-                <View style={{ width: 12, height: 2.2, borderRadius: 1.5, backgroundColor: "#ffffff" }} />
-                <View
-                    style={{
-                        position: "absolute",
-                        left: 1,
-                        width: 6,
-                        height: 6,
-                        borderBottomWidth: 2.2,
-                        borderLeftWidth: 2.2,
-                        borderColor: "#ffffff",
-                        transform: [{ rotate: "45deg" }]
-                    }}
-                />
-            </View>
-        </View>
-    );
-}
-
-let nextFloatingId = 1;
-let activeFloatingOwnerId: number | null = null;
-
-export function DiscordSwapFloatingButton({
-    transport,
-    isActive
-}: {
-    transport: ValencedSwapTransport;
-    isActive: () => boolean;
-}) {
-    const [, setTick] = useState(0);
-    const instanceId = useRef<number>(nextFloatingId++).current;
-    const [isOwner, setIsOwner] = useState(() => {
-        if (activeFloatingOwnerId === null) {
-            activeFloatingOwnerId = instanceId;
-            return true;
-        }
-        return false;
-    });
-
-    useEffect(() => {
-        if (activeFloatingOwnerId === null) {
-            activeFloatingOwnerId = instanceId;
-            setIsOwner(true);
-        }
-        const unsub = transport.subscribe(() => setTick(t => t + 1));
-        return () => {
-            unsub();
-            if (activeFloatingOwnerId === instanceId) {
-                activeFloatingOwnerId = null;
-            }
-        };
-    }, [transport, instanceId]);
-
-    const win = Dimensions.get("window");
-    const buttonSize = 44;
-    const clampPos = (x: number, y: number) => {
-        const w = Dimensions.get("window").width;
-        const h = Dimensions.get("window").height;
-        return {
-            x: Math.max(8, Math.min(w - buttonSize - 8, x)),
-            y: Math.max(48, Math.min(h - buttonSize - 64, y))
-        };
-    };
-
-    const posRef = useRef({
-        x: Math.max(8, win.width - buttonSize - 14),
-        y: Math.max(48, win.height - 170)
-    });
-    const pan = useRef(new Animated.ValueXY(posRef.current)).current;
-    const dragStartRef = useRef(posRef.current);
-    const transportRef = useRef(transport);
-    transportRef.current = transport;
-
-    const panResponder = useRef(
-        PanResponder.create({
-            onStartShouldSetPanResponder: () => true,
-            onMoveShouldSetPanResponder: () => true,
-            onPanResponderGrant: () => {
-                dragStartRef.current = { ...posRef.current };
-            },
-            onPanResponderMove: (_evt, gesture) => {
-                const clamped = clampPos(dragStartRef.current.x + gesture.dx, dragStartRef.current.y + gesture.dy);
-                posRef.current = clamped;
-                pan.setValue(clamped);
-            },
-            onPanResponderRelease: (_evt, gesture) => {
-                const clamped = clampPos(dragStartRef.current.x + gesture.dx, dragStartRef.current.y + gesture.dy);
-                posRef.current = clamped;
-                pan.setValue(clamped);
-                if (Math.abs(gesture.dx) < 6 && Math.abs(gesture.dy) < 6) {
-                    openDashboardSheet(transportRef.current);
-                }
-            }
-        })
-    ).current;
-
-    if (!isOwner || !isActive() || !getShowFloatingButton()) {
-        return null;
-    }
-
-    const snap = transport.getSnapshot();
-    const locked = isSessionLocked();
-    const swapped = hasSavedCustomSessions();
-    const hasPending = snap.pendingIncomingList.length > 0;
-
-    const bgColor = locked ? "#da373c" : swapped ? "#23a55a" : snap.inboxConnected ? "#5865f2" : "#4e5058";
-    const badgeColor = hasPending ? "#f0b232" : snap.syncState.paired && snap.syncState.connected ? "#23a55a" : null;
-
-    return (
-        <Animated.View
-            {...panResponder.panHandlers}
-            style={{
-                position: "absolute",
-                left: 0,
-                top: 0,
-                width: buttonSize,
-                height: buttonSize,
-                borderRadius: buttonSize / 2,
-                backgroundColor: bgColor,
-                borderWidth: 1.5,
-                borderColor: "rgba(255,255,255,0.28)",
-                justifyContent: "center",
-                alignItems: "center",
-                elevation: 10,
-                shadowColor: "#000000",
-                shadowOffset: { width: 0, height: 4 },
-                shadowOpacity: 0.4,
-                shadowRadius: 6,
-                zIndex: 9999,
-                transform: [{ translateX: pan.x }, { translateY: pan.y }]
-            }}
-        >
-            <SwapArrowIcon />
-            {badgeColor && (
-                <View
-                    style={{
-                        position: "absolute",
-                        top: 2,
-                        right: 2,
-                        width: 10,
-                        height: 10,
-                        borderRadius: 5,
-                        backgroundColor: badgeColor,
-                        borderWidth: 1.5,
-                        borderColor: "#1e1f22"
-                    }}
-                />
-            )}
-        </Animated.View>
     );
 }

@@ -26,8 +26,7 @@ export const DEFAULT_PERSISTED_STATE: PersistedPluginState = {
     lockout: null,
     policy: { autoAccept: false, autoReject: false },
     syncConfig: null,
-    deviceId: "",
-    showFloatingButton: true
+    deviceId: ""
 };
 
 let storageRef: JsonStorage<PersistedPluginState> | null = null;
@@ -183,8 +182,7 @@ export async function loadPersistedState(): Promise<PersistedPluginState> {
                 loaded?.syncConfig && typeof loaded.syncConfig === "object" && loaded.syncConfig.codeHash
                     ? loaded.syncConfig
                     : null,
-            deviceId,
-            showFloatingButton: loaded?.showFloatingButton !== false
+            deviceId
         };
 
         if (needsSave) {
@@ -212,15 +210,6 @@ export function getWorkerUrl(): string {
 export async function setWorkerUrl(nextUrl: string): Promise<void> {
     const trimmed = nextUrl.trim();
     cachedState = { ...cachedState, workerUrl: trimmed || DEFAULT_WORKER_URL };
-    await persistAll();
-}
-
-export function getShowFloatingButton(): boolean {
-    return cachedState.showFloatingButton !== false;
-}
-
-export async function setShowFloatingButton(show: boolean): Promise<void> {
-    cachedState = { ...cachedState, showFloatingButton: Boolean(show) };
     await persistAll();
 }
 
