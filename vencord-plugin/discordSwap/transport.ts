@@ -142,6 +142,10 @@ export class SwapTransportManager {
         this.onIncomingOpen = fn;
     }
 
+    isSyncOperationActive(): boolean {
+        return Boolean(this.isApplyingRemoteSync || this.pendingSyncSnapshot);
+    }
+
     subscribe(fn: () => void): () => void {
         this.onStateChangeListeners.add(fn);
         return () => {
@@ -557,6 +561,12 @@ export class SwapTransportManager {
             }
 
             this.onIncomingOpen?.(incoming);
+            return;
+        }
+
+        if (type === "SWAP_HANDLED_ELSEWHERE" && reqId) {
+            this.pendingIncoming.delete(reqId);
+            this.emitChange();
             return;
         }
 
@@ -1221,11 +1231,21 @@ export class SwapTransportManager {
                 if (this.syncConnId !== connId) return;
                 void this.handleSyncMessage(raw);
             },
-            onClose: () => {
+            onClose: (code, reason) => {
                 if (this.syncConnId !== connId) return;
                 this.syncOpen = false;
                 this.clearSyncTimers();
                 this.syncDevices = [];
+                if (code === 4001 || reason === "SYNC_REVOKED") {
+                    if (getSyncConfig()) {
+                        this.pendingSyncSnapshot = null;
+                        void setSyncConfig(null).finally(() => this.emitChange());
+                        showToast("Sync Code was revoked from another device.", "failure");
+                    } else {
+                        this.emitChange();
+                    }
+                    return;
+                }
                 this.emitChange();
                 if (this.running && getSyncConfig()?.codeHash) {
                     this.syncReconnectTimer = setTimeout(() => {
@@ -1463,12 +1483,14 @@ export class SwapTransportManager {
     }
 
     async disconnectSyncCode(revoke = false): Promise<SyncPublicState> {
-        const oldCode = getSyncConfig()?.code;
+        const oldCfg = getSyncConfig();
+        const oldCode = oldCfg?.code;
+        const oldHash = oldCfg?.codeHash;
         this.pendingSyncSnapshot = null;
         await setSyncConfig(null);
         this.disconnectSyncSocket();
-        if (revoke && oldCode) {
-            await this.postWorkerJson("/sync/revoke", { code: oldCode });
+        if (revoke && (oldCode || oldHash)) {
+            await this.postWorkerJson("/sync/revoke", { code: oldCode, codeHash: oldHash });
         }
         this.emitChange();
         return this.buildPublicSyncState();

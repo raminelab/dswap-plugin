@@ -15,7 +15,7 @@
     'div:nth-child(2) > ul > li:nth-child(1)';
 
   const LOGOUT_SELECTOR =
-    '[role="menuitem"][id*="logout" i], [data-list-item-id*="logout" i], [data-tab-id*="logout" i], [aria-label*="Log Out" i]';
+    '[role="menuitem"][id*="logout" i], [data-list-item-id*="logout" i], [data-tab-id*="logout" i], [aria-label*="Log Out" i], [aria-label*="Logout" i]';
 
   function decodeTokenUserId(rawToken) {
     const clean = rawToken ? String(rawToken).replace(/^"|"$/g, '') : null;
@@ -140,13 +140,19 @@
       body.dswap-swapped [id^="popout_"] [aria-label*="Switch Accounts" i],
       body.dswap-swapped [id^="popout_"] [id*="switch-account" i],
       body.dswap-swapped [role="menuitem"][id*="account-switch" i],
+      body.dswap-swapped [role="menuitem"][id*="logout" i],
+      body.dswap-swapped [data-list-item-id*="logout" i],
+      body.dswap-swapped [data-tab-id*="logout" i],
+      body.dswap-swapped [aria-label*="Log Out" i],
+      body.dswap-swapped [aria-label*="Logout" i],
       body.dswap-locked [id^="popout_"] [aria-label*="Switch Accounts" i],
       body.dswap-locked [id^="popout_"] [id*="switch-account" i],
       body.dswap-locked [role="menuitem"][id*="account-switch" i],
       body.dswap-locked [role="menuitem"][id*="logout" i],
       body.dswap-locked [data-list-item-id*="logout" i],
       body.dswap-locked [data-tab-id*="logout" i],
-      body.dswap-locked [aria-label*="Log Out" i] {
+      body.dswap-locked [aria-label*="Log Out" i],
+      body.dswap-locked [aria-label*="Logout" i] {
         display: none !important;
         pointer-events: none !important;
       }
@@ -189,7 +195,7 @@
     syncBodyProtectionClasses();
 
     const switchBlocked = lockState.sessionLocked || hasSwappedSession();
-    const logoutBlocked = lockState.sessionLocked;
+    const logoutBlocked = lockState.sessionLocked || hasSwappedSession();
 
     if (switchBlocked) {
       for (const el of document.querySelectorAll(SWITCH_ACCOUNTS_SELECTOR)) {
@@ -258,7 +264,7 @@
 
   function interceptAccountUiEvent(event) {
     const switchBlocked = lockState.sessionLocked || hasSwappedSession();
-    const logoutBlocked = lockState.sessionLocked;
+    const logoutBlocked = lockState.sessionLocked || hasSwappedSession();
     if (!switchBlocked && !logoutBlocked) return;
 
     const hitSwitch = switchBlocked && isSwitchAccountTarget(event.target);
@@ -269,7 +275,7 @@
       event.stopPropagation();
       event.stopImmediatePropagation();
       if (event.type === 'click') {
-        notifyLockBlocked(logoutBlocked ? 'locked' : 'swapped');
+        notifyLockBlocked(lockState.sessionLocked ? 'locked' : 'swapped');
       }
     }
   }
@@ -281,11 +287,11 @@
   const origFetch = window.fetch;
   if (typeof origFetch === 'function') {
     window.fetch = function (input) {
-      if (lockState.sessionLocked) {
+      if (lockState.sessionLocked || hasSwappedSession()) {
         const url = typeof input === 'string' ? input : input?.url;
         if (isLogoutUrl(url)) {
-          notifyLockBlocked();
-          return Promise.reject(new Error('Blocked by Discord Swap Timed Lockout.'));
+          notifyLockBlocked(lockState.sessionLocked ? 'locked' : 'swapped');
+          return Promise.reject(new Error('Blocked by Discord Swap protection.'));
         }
       }
       return origFetch.apply(this, arguments);
@@ -300,9 +306,9 @@
 
   const origXhrSend = XMLHttpRequest.prototype.send;
   XMLHttpRequest.prototype.send = function () {
-    if (lockState.sessionLocked && isLogoutUrl(this.__dswapUrl)) {
-      notifyLockBlocked();
-      throw new Error('Blocked by Discord Swap Timed Lockout.');
+    if ((lockState.sessionLocked || hasSwappedSession()) && isLogoutUrl(this.__dswapUrl)) {
+      notifyLockBlocked(lockState.sessionLocked ? 'locked' : 'swapped');
+      throw new Error('Blocked by Discord Swap protection.');
     }
     return origXhrSend.apply(this, arguments);
   };

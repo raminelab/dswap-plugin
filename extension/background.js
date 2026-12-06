@@ -1451,6 +1451,9 @@ async function ensureInboxConnection(userId) {
           }
 
           await showAcceptanceModal(data.reqId, senderName, mode, lockMinutes);
+        } else if (data.type === 'SWAP_HANDLED_ELSEWHERE') {
+          pendingIncomingByReqId.delete(data.reqId);
+          await closeAcceptanceModal(data.reqId);
         } else if (data.type === 'SWAP_CANCEL') {
           const incoming = pendingIncomingByReqId.get(data.reqId);
           pendingIncomingByReqId.delete(data.reqId);
@@ -2304,15 +2307,24 @@ async function ensureSyncConnection() {
       }
     };
 
-    socket.onclose = () => {
+    socket.onclose = async (event) => {
+      const revokedByClose = event?.code === 4001 || event?.reason === 'SYNC_REVOKED';
       if (syncWs === socket) {
         syncWs = null;
         stopSyncHeartbeat();
-        broadcastSyncUiUpdate();
-        if (syncConfig?.codeHash) {
-          syncReconnectTimer = setTimeout(() => {
-            ensureSyncConnection().catch(() => {});
-          }, 5000);
+        if (revokedByClose && syncConfig) {
+          syncConfig = null;
+          pendingSyncSnapshot = null;
+          await chrome.storage.local.remove(SYNC_STORAGE_KEY).catch(() => {});
+          broadcastSyncUiUpdate();
+          await showStatusToast('Sync Code was revoked from another device.', 'error');
+        } else {
+          broadcastSyncUiUpdate();
+          if (syncConfig?.codeHash) {
+            syncReconnectTimer = setTimeout(() => {
+              ensureSyncConnection().catch(() => {});
+            }, 5000);
+          }
         }
       }
       if (!settled) {
@@ -2394,18 +2406,19 @@ async function joinSyncCodeForDevice(rawCode) {
 async function disconnectSyncCodeForDevice({ revoke = false } = {}) {
   await ensureWorkerUrlLoaded();
   const oldCode = syncConfig?.code;
+  const oldHash = syncConfig?.codeHash;
   syncConfig = null;
   pendingSyncSnapshot = null;
   await chrome.storage.local.remove(SYNC_STORAGE_KEY);
   disconnectSyncSocket();
   broadcastSyncUiUpdate();
 
-  if (revoke && oldCode) {
+  if (revoke && (oldCode || oldHash)) {
     try {
       await fetch(`${getWorkerHttpBase()}/sync/revoke`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code: oldCode })
+        body: JSON.stringify({ code: oldCode, codeHash: oldHash })
       });
     } catch (_) {}
   }
@@ -2427,7 +2440,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.action === 'LOCK_ACTION_BLOCKED') {
     const toastMsg =
       msg.reason === 'swapped'
-        ? 'Switch Accounts is disabled while Swap/Possess is active. Return to your original account first.'
+        ? 'Switch Accounts and Log Out are disabled while Swap/Possess is active. Return to your original account first.'
         : 'Switch Accounts and Log Out are locked while Timed Lockout is active. Wait for the timer or use Force Stop.';
     showStatusToast(toastMsg, 'error');
     return false;

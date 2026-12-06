@@ -1,6 +1,6 @@
 {
   "name": "discord-swap-valenced",
-  "version": "3.2.0",
+  "version": "3.2.4",
   "private": true,
   "type": "module",
   "scripts": {

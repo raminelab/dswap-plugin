@@ -1298,6 +1298,9 @@ export function SwapDashboardModal({
                                                 Connected devices: {snap.syncState.devices.map(d => d.label).join(", ")}
                                             </div>
                                         )}
+                                        <div style={{ color: "#f0b232", fontSize: "11px" }}>
+                                            Tip: Avoid active simultaneous swaps across Desktop Browser &amp; Mobile, as Discord may force-logout cross-platform tokens.
+                                        </div>
 
                                         <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
                                             <button

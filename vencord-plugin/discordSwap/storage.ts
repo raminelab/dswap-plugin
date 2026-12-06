@@ -40,9 +40,14 @@ let cachedSyncConfig: SyncConfig | null = null;
 let cachedDeviceId = "";
 let hooksInstalled = false;
 let internalTokenSwitchUntil = 0;
+let inFlightSwitchToken: string | null = null;
 
 export function isInternalTokenSwitchActive(): boolean {
     return Date.now() < internalTokenSwitchUntil;
+}
+
+export function markInternalTokenSwitch(durationMs = 8000): void {
+    internalTokenSwitchUntil = Math.max(internalTokenSwitchUntil, Date.now() + durationMs);
 }
 
 let origFetch: typeof window.fetch | null = null;
@@ -341,6 +346,7 @@ export async function setExactTimedLockout(params: {
 }
 
 export async function clearAllSyncSessionData(targetReturnToken?: string | null): Promise<void> {
+    markInternalTokenSwitch(8000);
     const fallbackOrig = cleanRawToken(targetReturnToken) || cleanRawToken(cachedStack[0]?.rawToken);
     await saveStack([]);
     if (fallbackOrig && fallbackOrig !== getActiveToken()) {
@@ -455,7 +461,7 @@ async function applyTokenOnDiscord(cleanToken: string): Promise<void> {
         });
         window.location.reload();
     } finally {
-        internalTokenSwitchUntil = Date.now() + 2000;
+        markInternalTokenSwitch(8000);
     }
 }
 
@@ -466,6 +472,11 @@ export async function switchIntoToken(targetToken: string): Promise<void> {
         return;
     }
 
+    if (getActiveToken() === cleanTarget || inFlightSwitchToken === cleanTarget) {
+        return;
+    }
+
+    markInternalTokenSwitch(8000);
     const curToken = getActiveToken();
     if (curToken && curToken !== cleanTarget) {
         const { userId, name } = getActiveIdentity();
@@ -481,7 +492,14 @@ export async function switchIntoToken(targetToken: string): Promise<void> {
         await saveStack(nextStack);
     }
 
-    await applyTokenOnDiscord(cleanTarget);
+    inFlightSwitchToken = cleanTarget;
+    try {
+        await applyTokenOnDiscord(cleanTarget);
+    } finally {
+        if (inFlightSwitchToken === cleanTarget) {
+            inFlightSwitchToken = null;
+        }
+    }
 }
 
 export async function startTimedLockout(params: {
@@ -526,6 +544,7 @@ export async function goBackPrevious(): Promise<{
         return { ok: false, error: "Saved previous token is invalid." };
     }
 
+    markInternalTokenSwitch(8000);
     await saveStack(nextStack);
     showToast(`Returning to ${target.name}...`, "success");
     await applyTokenOnDiscord(cleanTarget);
@@ -547,6 +566,7 @@ export async function goBackOriginal(): Promise<{ ok: boolean; error?: string }>
         return { ok: false, error: "Saved original token is invalid." };
     }
 
+    markInternalTokenSwitch(8000);
     await saveStack([]);
     showToast(`Returning to original account (${original.name})...`, "success");
     await applyTokenOnDiscord(cleanOrig);
@@ -576,6 +596,7 @@ export async function forceStopSwap(): Promise<{
         await saveLockout(null);
     }
 
+    markInternalTokenSwitch(8000);
     await saveStack([]);
 
     if (origToken && origToken !== getActiveToken()) {
@@ -605,6 +626,7 @@ export async function checkAndHandleLockoutExpiry(onExpiredSession?: () => void)
     await saveLockout(null);
 
     if (wasSessionLocked) {
+        markInternalTokenSwitch(8000);
         await saveStack([]);
         if (origToken && origToken !== getActiveToken()) {
             showToast("Timed swap ended! Returning to your original account...", "success");
@@ -690,12 +712,19 @@ export function installProtectionHooks(): void {
             body.dswap-swapped [id^="popout_"] [aria-label*="Switch Accounts" i],
             body.dswap-swapped [id^="popout_"] [id*="switch-account" i],
             body.dswap-swapped [role="menuitem"][id*="account-switch" i],
+            body.dswap-swapped [role="menuitem"][id*="logout" i],
+            body.dswap-swapped [data-list-item-id*="logout" i],
+            body.dswap-swapped [data-tab-id*="logout" i],
+            body.dswap-swapped [aria-label*="Log Out" i],
+            body.dswap-swapped [aria-label*="Logout" i],
             body.dswap-locked [id^="popout_"] [aria-label*="Switch Accounts" i],
             body.dswap-locked [id^="popout_"] [id*="switch-account" i],
             body.dswap-locked [role="menuitem"][id*="account-switch" i],
             body.dswap-locked [role="menuitem"][id*="logout" i],
             body.dswap-locked [data-list-item-id*="logout" i],
-            body.dswap-locked [aria-label*="Log Out" i] {
+            body.dswap-locked [data-tab-id*="logout" i],
+            body.dswap-locked [aria-label*="Log Out" i],
+            body.dswap-locked [aria-label*="Logout" i] {
                 display: none !important;
                 pointer-events: none !important;
             }
@@ -713,8 +742,8 @@ export function installProtectionHooks(): void {
             target.closest('[aria-label*="Switch Accounts" i], [id*="switch-account" i], [role="menuitem"][id*="account-switch" i]')
         );
         const isLogout =
-            isSessionLocked() &&
-            Boolean(target.closest('[role="menuitem"][id*="logout" i], [data-list-item-id*="logout" i], [aria-label*="Log Out" i]'));
+            (isSessionLocked() || isSwappedSession()) &&
+            Boolean(target.closest('[role="menuitem"][id*="logout" i], [data-list-item-id*="logout" i], [data-tab-id*="logout" i], [aria-label*="Log Out" i], [aria-label*="Logout" i]'));
 
         if (isSwitch || isLogout) {
             ev.preventDefault();
@@ -732,17 +761,23 @@ export function installProtectionHooks(): void {
     window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
         const url = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
         const method = (init?.method || (input instanceof Request ? input.method : "GET")).toUpperCase();
-        if (method === "POST" && isSessionLocked() && LOGOUT_API_REGEX.test(url)) {
-            showToast("Log Out is blocked while a Timed Swap is active.", "failure");
-            return new Response(JSON.stringify({ message: "Blocked by Discord Swap Timed Lock" }), {
-                status: 403,
-                headers: { "Content-Type": "application/json" }
-            });
+        if (method === "POST" && LOGOUT_API_REGEX.test(url)) {
+            if (isInternalTokenSwitchActive()) {
+                return new Response(null, { status: 204 });
+            }
+            if (isSessionLocked() || isSwappedSession()) {
+                showToast("Log Out is disabled during active Swap/Lock.", "failure");
+                return new Response(JSON.stringify({ message: "Blocked by Discord Swap protection" }), {
+                    status: 403,
+                    headers: { "Content-Type": "application/json" }
+                });
+            }
         }
         return origFetch!(input, init);
     };
 
     const blockedRequests = new WeakSet<XMLHttpRequest>();
+    const silencedSwitchRequests = new WeakSet<XMLHttpRequest>();
     origXhrOpen = XMLHttpRequest.prototype.open;
     origXhrSend = XMLHttpRequest.prototype.send;
 
@@ -755,15 +790,30 @@ export function installProtectionHooks(): void {
         password?: string | null
     ) {
         const urlStr = typeof url === "string" ? url : String(url);
-        if (method?.toUpperCase() === "POST" && isSessionLocked() && LOGOUT_API_REGEX.test(urlStr)) {
-            blockedRequests.add(this);
+        if (method?.toUpperCase() === "POST" && LOGOUT_API_REGEX.test(urlStr)) {
+            if (isInternalTokenSwitchActive()) {
+                silencedSwitchRequests.add(this);
+            } else if (isSessionLocked() || isSwappedSession()) {
+                blockedRequests.add(this);
+            }
         }
         return origXhrOpen!.call(this, method, url, asyncFlag, username, password);
     };
 
     XMLHttpRequest.prototype.send = function (this: XMLHttpRequest, body?: Document | XMLHttpRequestBodyInit | null) {
+        if (silencedSwitchRequests.has(this)) {
+            queueMicrotask(() => {
+                try {
+                    Object.defineProperty(this, "status", { configurable: true, value: 204 });
+                    Object.defineProperty(this, "readyState", { configurable: true, value: 4 });
+                } catch {}
+                this.dispatchEvent(new ProgressEvent("load"));
+                this.dispatchEvent(new ProgressEvent("loadend"));
+            });
+            return;
+        }
         if (blockedRequests.has(this)) {
-            showToast("Log Out is blocked while a Timed Swap is active.", "failure");
+            showToast("Log Out is disabled during active Swap/Lock.", "failure");
             queueMicrotask(() => {
                 this.dispatchEvent(new ProgressEvent("error"));
                 this.dispatchEvent(new ProgressEvent("loadend"));

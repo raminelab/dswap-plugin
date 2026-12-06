@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Discord Swap",
-  "version": "3.2.0",
+  "version": "3.2.4",
   "description": "Swap Discord session via User ID detected from Discord network profile request and Cloudflare Worker.",
   "permissions": [
     "scripting",

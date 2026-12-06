@@ -70,6 +70,7 @@ let launcherUnsub: (() => void) | null = null;
 let keydownHandler: ((ev: KeyboardEvent) => void) | null = null;
 let lastKnownUserId: string | null = null;
 let autoDisconnectingSync = false;
+let accountMismatchTicks = 0;
 
 function detectCurrentDmTarget(): PartnerTarget | null {
     try {
@@ -302,6 +303,8 @@ export default definePlugin({
         mountLauncherButton();
 
         lastKnownUserId = getActiveIdentity().userId;
+        autoDisconnectingSync = false;
+        accountMismatchTicks = 0;
         lockoutTickTimer = setInterval(() => {
             void transport.checkLockExpiryAndSync();
 
@@ -313,10 +316,19 @@ export default definePlugin({
                 transport.ensureInboxConnected();
             }
 
-            if (curId && !hasSavedCustomSessions() && !isSessionLocked() && !isInternalTokenSwitchActive()) {
+            if (
+                curId &&
+                !hasSavedCustomSessions() &&
+                !isSessionLocked() &&
+                !isInternalTokenSwitchActive() &&
+                !transport.isSyncOperationActive()
+            ) {
                 const syncCfg = getSyncConfig();
-                if (syncCfg?.codeHash && syncCfg.ownerUserId && curId !== syncCfg.ownerUserId) {
-                    if (!autoDisconnectingSync) {
+                const curTok = getActiveToken();
+                if (syncCfg?.codeHash && syncCfg.ownerUserId && curTok && curId !== syncCfg.ownerUserId) {
+                    accountMismatchTicks += 1;
+                    if (accountMismatchTicks >= 3 && !autoDisconnectingSync) {
+                        accountMismatchTicks = 0;
                         autoDisconnectingSync = true;
                         void transport
                             .disconnectSyncCode(false)
@@ -331,11 +343,13 @@ export default definePlugin({
                             });
                     }
                 } else {
-                    const curTok = getActiveToken();
+                    accountMismatchTicks = 0;
                     if (syncCfg?.codeHash && curTok && syncCfg.ownerUserId === curId && syncCfg.originToken !== curTok) {
                         void setSyncConfig({ ...syncCfg, originToken: curTok });
                     }
                 }
+            } else {
+                accountMismatchTicks = 0;
             }
 
             const snap = transport.getSnapshot();
@@ -364,6 +378,8 @@ export default definePlugin({
             clearInterval(lockoutTickTimer);
             lockoutTickTimer = null;
         }
+        autoDisconnectingSync = false;
+        accountMismatchTicks = 0;
         if (keydownHandler) {
             window.removeEventListener("keydown", keydownHandler);
             keydownHandler = null;

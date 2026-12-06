@@ -545,7 +545,7 @@ export function DiscordSwapDashboard({ transport }: { transport: ValencedSwapTra
                             <Text variant="heading-md/bold" style={{ color: "#ffffff" }}>
                                 Discord Swap
                             </Text>
-                            <StatusPill text="v3.2.0" tone="blurple" />
+                            <StatusPill text="v3.2.4" tone="blurple" />
                         </View>
                         <StatusPill
                             text={snap.inboxConnected ? "Inbox Ready" : "Connecting"}
@@ -1228,6 +1228,9 @@ export function DiscordSwapDashboard({ transport }: { transport: ValencedSwapTra
                                                 Devices: {snap.syncState.devices.map(d => d.label).join(", ")}
                                             </Text>
                                         )}
+                                        <Text variant="text-xs/normal" style={{ color: "#f0b232" }}>
+                                            Tip: Avoid active simultaneous swaps across Desktop Browser & Mobile, as Discord may force-logout cross-platform tokens.
+                                        </Text>
                                     </View>
                                     <Stack direction="horizontal" spacing={8}>
                                         <Button

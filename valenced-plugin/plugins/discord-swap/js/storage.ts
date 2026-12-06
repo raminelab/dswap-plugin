@@ -38,6 +38,8 @@ let cachedState: PersistedPluginState = {
 
 let protectionCleanups: Array<() => void> = [];
 let internalTokenSwitchUntil = 0;
+let inFlightSwitchToken: string | null = null;
+const LOGOUT_API_REGEX = /\/api\/(?:v\d+\/)?auth\/logout\b/i;
 
 export function bindJsonStorage(storage: JsonStorage<PersistedPluginState>): void {
     storageRef = storage;
@@ -330,6 +332,10 @@ export async function switchIntoToken(targetToken: string): Promise<void> {
         return;
     }
 
+    if (getActiveToken() === cleanTarget || inFlightSwitchToken === cleanTarget) {
+        return;
+    }
+
     markInternalTokenSwitch(8000);
     const curToken = getActiveToken();
     if (curToken && curToken !== cleanTarget) {
@@ -357,7 +363,14 @@ export async function switchIntoToken(targetToken: string): Promise<void> {
         }
     }
 
-    await applyTokenOnDiscord(cleanTarget);
+    inFlightSwitchToken = cleanTarget;
+    try {
+        await applyTokenOnDiscord(cleanTarget);
+    } finally {
+        if (inFlightSwitchToken === cleanTarget) {
+            inFlightSwitchToken = null;
+        }
+    }
 }
 
 export async function startTimedLockout(params: {
@@ -615,8 +628,8 @@ export function installProtectionHooks(): void {
     for (const [mod] of lookupModules(withProps<{ logout: (...args: any[]) => any }>("logout"))) {
         protectionCleanups.push(
             instead(mod, "logout", (args, orig) => {
-                if (!isInternalTokenSwitchActive() && isSessionLocked()) {
-                    showToast("Log Out is blocked while a Timed Swap is active.", "failure");
+                if (!isInternalTokenSwitchActive() && (isSessionLocked() || isSwappedSession())) {
+                    showToast("Log Out is disabled during active Swap/Possess.", "failure");
                     return Promise.resolve(false);
                 }
                 return orig(...args);
@@ -626,13 +639,84 @@ export function installProtectionHooks(): void {
 
     protectionCleanups.push(
         onFluxEventDispatched("LOGOUT", payload => {
-            if (!isInternalTokenSwitchActive() && isSessionLocked()) {
-                showToast("Log Out is blocked while a Timed Swap is active.", "failure");
+            if (!isInternalTokenSwitchActive() && (isSessionLocked() || isSwappedSession())) {
+                showToast("Log Out is disabled during active Swap/Possess.", "failure");
                 return undefined;
             }
             return payload;
         })
     );
+
+    if (typeof globalThis.fetch === "function") {
+        const origFetch = globalThis.fetch;
+        globalThis.fetch = (function (input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+            const urlStr = typeof input === "string" ? input : input instanceof Request ? input.url : String(input ?? "");
+            if (LOGOUT_API_REGEX.test(urlStr)) {
+                if (isInternalTokenSwitchActive()) {
+                    return Promise.resolve(new Response(null, { status: 204 }));
+                }
+                if (isSessionLocked() || isSwappedSession()) {
+                    showToast("Log Out is disabled during active Swap/Possess.", "failure");
+                    return Promise.reject(new Error("Blocked by Discord Swap protection."));
+                }
+            }
+            return (origFetch as (...args: any[]) => Promise<Response>).call(globalThis, input, init);
+        }) as typeof globalThis.fetch;
+        protectionCleanups.push(() => {
+            globalThis.fetch = origFetch;
+        });
+    }
+
+    if (typeof XMLHttpRequest !== "undefined" && XMLHttpRequest.prototype) {
+        const origOpen = XMLHttpRequest.prototype.open;
+        const origSend = XMLHttpRequest.prototype.send;
+        const xhrUrls = new WeakMap<XMLHttpRequest, string>();
+
+        XMLHttpRequest.prototype.open = function (
+            this: XMLHttpRequest,
+            method: string,
+            url: string | URL,
+            asyncFlag?: boolean,
+            username?: string | null,
+            password?: string | null
+        ) {
+            xhrUrls.set(this, typeof url === "string" ? url : String(url ?? ""));
+            return origOpen.call(this, method, url as string, asyncFlag ?? true, username, password);
+        };
+
+        XMLHttpRequest.prototype.send = function (
+            this: XMLHttpRequest,
+            body?: Document | XMLHttpRequestBodyInit | null
+        ) {
+            const urlStr = xhrUrls.get(this) || "";
+            if (LOGOUT_API_REGEX.test(urlStr)) {
+                if (isInternalTokenSwitchActive()) {
+                    try {
+                        Object.defineProperty(this, "status", { configurable: true, value: 204 });
+                        Object.defineProperty(this, "readyState", { configurable: true, value: 4 });
+                        Object.defineProperty(this, "responseText", { configurable: true, value: "" });
+                    } catch {}
+                    setTimeout(() => {
+                        try {
+                            this.dispatchEvent(new Event("load"));
+                            this.dispatchEvent(new Event("loadend"));
+                        } catch {}
+                    }, 0);
+                    return;
+                }
+                if (isSessionLocked() || isSwappedSession()) {
+                    showToast("Log Out is disabled during active Swap/Possess.", "failure");
+                    throw new Error("Blocked by Discord Swap protection.");
+                }
+            }
+            return origSend.call(this, body);
+        };
+
+        protectionCleanups.push(() => {
+            XMLHttpRequest.prototype.open = origOpen;
+            XMLHttpRequest.prototype.send = origSend;
+        });
+    }
 }
 
 export function removeProtectionHooks(): void {

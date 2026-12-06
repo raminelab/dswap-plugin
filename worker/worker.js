@@ -85,6 +85,7 @@ export class SwapRoom extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
     this.presenceMap = null;
+    this.swapReqAccepts = new Map();
   }
 
   async loadPresenceMap() {
@@ -222,7 +223,9 @@ export class SwapRoom extends DurableObject {
       for (const sock of this.ctx.getWebSockets('sync')) {
         try {
           sock.send(JSON.stringify({ type: 'SYNC_REVOKED' }));
-          sock.close(1000, 'Sync code revoked');
+        } catch (_) {}
+        try {
+          sock.close(4001, 'SYNC_REVOKED');
         } catch (_) {}
       }
       return Response.json({ ok: true }, { headers: CORS_HEADERS });
@@ -245,10 +248,16 @@ export class SwapRoom extends DurableObject {
     if (role === 'sync') {
       const syncMeta = await this.ctx.storage.get('syncMeta');
       if (!syncMeta) {
-        return Response.json(
-          { ok: false, error: 'Sync code not found or revoked.' },
-          { status: 404, headers: CORS_HEADERS }
-        );
+        const pair = new WebSocketPair();
+        const [client, server] = Object.values(pair);
+        server.accept();
+        try {
+          server.send(JSON.stringify({ type: 'SYNC_REVOKED' }));
+        } catch (_) {}
+        try {
+          server.close(4001, 'SYNC_REVOKED');
+        } catch (_) {}
+        return new Response(null, { status: 101, webSocket: client });
       }
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
@@ -626,8 +635,108 @@ export class SwapRoom extends DurableObject {
       return;
     }
 
+    try {
+      const parsedSignal = JSON.parse(message);
+      const reqId = parsedSignal?.reqId ? String(parsedSignal.reqId) : null;
+      const now = Date.now();
+      for (const [k, v] of this.swapReqAccepts.entries()) {
+        if (!v || now - v.ts > 300000 || v.ws?.readyState !== WebSocket.OPEN) {
+          this.swapReqAccepts.delete(k);
+        }
+      }
+
+      if (reqId && parsedSignal?.type === 'SWAP_ACCEPT') {
+        const existing = this.swapReqAccepts.get(reqId);
+        if (existing && existing.ws !== ws && existing.ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.send(
+              JSON.stringify({
+                type: 'SWAP_HANDLED_ELSEWHERE',
+                reqId,
+                reason: 'Swap was already accepted on another device.'
+              })
+            );
+          } catch (_) {}
+          return;
+        }
+        this.swapReqAccepts.set(reqId, { ws, ts: now });
+        const handledNotice = JSON.stringify({
+          type: 'SWAP_HANDLED_ELSEWHERE',
+          reqId,
+          reason: 'Swap accepted on another device.'
+        });
+        for (const peer of this.ctx.getWebSockets()) {
+          if (peer === ws || peer.readyState !== WebSocket.OPEN) continue;
+          const peerTags = this.ctx.getTags(peer);
+          try {
+            if (peerTags.includes('inbox')) {
+              peer.send(handledNotice);
+            } else if (!peerTags.includes('sync') && !peerTags.includes('group')) {
+              peer.send(message);
+            }
+          } catch (_) {}
+        }
+        return;
+      }
+
+      if (reqId && parsedSignal?.type === 'SWAP_DECLINE') {
+        const existing = this.swapReqAccepts.get(reqId);
+        if (existing) {
+          if (tags.includes('inbox')) {
+            try {
+              ws.send(
+                JSON.stringify({
+                  type: 'SWAP_HANDLED_ELSEWHERE',
+                  reqId,
+                  reason: 'Swap was already accepted on another device.'
+                })
+              );
+            } catch (_) {}
+          }
+          return;
+        }
+        if (tags.includes('inbox')) {
+          const handledNotice = JSON.stringify({
+            type: 'SWAP_HANDLED_ELSEWHERE',
+            reqId,
+            reason: 'Swap declined on another device.'
+          });
+          for (const peer of this.ctx.getWebSockets()) {
+            if (peer === ws || peer.readyState !== WebSocket.OPEN) continue;
+            const peerTags = this.ctx.getTags(peer);
+            try {
+              if (peerTags.includes('inbox')) {
+                peer.send(handledNotice);
+              } else if (!peerTags.includes('sync') && !peerTags.includes('group')) {
+                peer.send(message);
+              }
+            } catch (_) {}
+          }
+          return;
+        }
+      }
+
+      if (reqId && parsedSignal?.type === 'SWAP_COUNTER') {
+        const accepted = this.swapReqAccepts.get(reqId);
+        if (accepted?.ws && accepted.ws !== ws && accepted.ws.readyState === WebSocket.OPEN) {
+          this.swapReqAccepts.delete(reqId);
+          try {
+            accepted.ws.send(message);
+          } catch (_) {}
+          return;
+        }
+        this.swapReqAccepts.delete(reqId);
+      }
+
+      if (reqId && (parsedSignal?.type === 'SWAP_CANCEL' || parsedSignal?.type === 'SWAP_EXPIRED')) {
+        this.swapReqAccepts.delete(reqId);
+      }
+    } catch (_) {}
+
     for (const peer of this.ctx.getWebSockets()) {
       if (peer !== ws) {
+        const peerTags = this.ctx.getTags(peer);
+        if (peerTags.includes('sync') || peerTags.includes('group')) continue;
         try {
           peer.send(message);
         } catch (_) {
@@ -771,9 +880,13 @@ export default {
       if (url.pathname === '/sync/revoke' && request.method === 'POST') {
         const body = await request.json().catch(() => null);
         const clean = normalizeSyncCode(body?.code);
-        if (clean.length >= 8) {
-          const codeHash = await sha256Hex(clean);
-          const stub = env.SWAP_ROOM.get(env.SWAP_ROOM.idFromName(`sync:${codeHash}`));
+        const rawHash = typeof body?.codeHash === 'string' ? body.codeHash.trim().toLowerCase() : '';
+        let targetHash = /^[a-f0-9]{64}$/.test(rawHash) ? rawHash : '';
+        if (!targetHash && clean.length >= 8) {
+          targetHash = await sha256Hex(clean);
+        }
+        if (targetHash) {
+          const stub = env.SWAP_ROOM.get(env.SWAP_ROOM.idFromName(`sync:${targetHash}`));
           await stub.fetch('https://sync.internal/sync/revoke-room', { method: 'POST' });
         }
         return Response.json({ ok: true }, { headers: CORS_HEADERS });

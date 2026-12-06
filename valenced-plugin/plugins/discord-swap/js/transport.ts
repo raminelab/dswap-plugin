@@ -448,6 +448,17 @@ export class ValencedSwapTransport {
             return;
         }
 
+        if (data.type === "SWAP_HANDLED_ELSEWHERE") {
+            const reqId = String(data.reqId || "");
+            const pending = this.pendingIncoming.get(reqId);
+            if (pending) {
+                clearTimeout(pending.timer);
+                this.pendingIncoming.delete(reqId);
+                this.emitChange();
+            }
+            return;
+        }
+
         if (data.type === "SWAP_DECLINE") {
             const reqId = String(data.reqId || "");
             const pending = this.pendingIncoming.get(reqId);
@@ -717,6 +728,17 @@ export class ValencedSwapTransport {
 
             this.setBanner("success", `Switched into ${partnerName}!`);
             showToast(`Switched into ${partnerName}!`, "success");
+            return;
+        }
+
+        if (data.type === "SWAP_HANDLED_ELSEWHERE") {
+            const reqId = String(data.reqId || "");
+            const pending = this.pendingIncoming.get(reqId);
+            if (pending) {
+                clearTimeout(pending.timer);
+                this.pendingIncoming.delete(reqId);
+                this.emitChange();
+            }
             return;
         }
 
@@ -1024,12 +1046,24 @@ export class ValencedSwapTransport {
             this.syncOpen = false;
         };
 
-        ws.onclose = () => {
+        ws.onclose = ev => {
             if (this.syncWs !== ws) return;
             this.syncConnectingAt = 0;
             this.syncOpen = false;
             this.clearSyncTimers();
             this.syncDevices = [];
+            const closeCode = typeof (ev as CloseEvent)?.code === "number" ? (ev as CloseEvent).code : 0;
+            const closeReason = typeof (ev as CloseEvent)?.reason === "string" ? (ev as CloseEvent).reason : "";
+            if (closeCode === 4001 || closeReason === "SYNC_REVOKED") {
+                if (getSyncConfig()) {
+                    this.pendingSyncSnapshot = null;
+                    void setSyncConfig(null).finally(() => this.emitChange());
+                    showToast("Sync Code was revoked from another device.", "failure");
+                } else {
+                    this.emitChange();
+                }
+                return;
+            }
             this.emitChange();
             if (this.running && getSyncConfig()?.codeHash) {
                 this.syncReconnectTimer = setTimeout(() => {
@@ -1277,12 +1311,14 @@ export class ValencedSwapTransport {
     }
 
     async disconnectSyncCode(revoke = false): Promise<SyncPublicState> {
-        const oldCode = getSyncConfig()?.code;
+        const oldCfg = getSyncConfig();
+        const oldCode = oldCfg?.code;
+        const oldHash = oldCfg?.codeHash;
         this.pendingSyncSnapshot = null;
         await setSyncConfig(null);
         this.disconnectSyncSocket();
-        if (revoke && oldCode) {
-            await this.postWorkerJson("/sync/revoke", { code: oldCode });
+        if (revoke && (oldCode || oldHash)) {
+            await this.postWorkerJson("/sync/revoke", { code: oldCode, codeHash: oldHash });
         }
         this.emitChange();
         return this.buildPublicSyncState();
