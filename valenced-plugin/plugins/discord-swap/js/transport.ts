@@ -24,7 +24,6 @@ import {
 import {
     type AllModes,
     clampLockMinutes,
-    cleanRawToken,
     decodeTokenUserId,
     doesLockApplyToRole,
     formatRemainingTime,
