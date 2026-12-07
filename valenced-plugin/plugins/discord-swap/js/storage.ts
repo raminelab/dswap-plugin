@@ -647,6 +647,43 @@ export function installProtectionHooks(): void {
         })
     );
 
+    protectionCleanups.push(
+        onFluxEventDispatched<{ code?: number }>("CONNECTION_CLOSED", payload => {
+            if (payload?.code === 4004 && (isSwappedSession() || isInternalTokenSwitchActive())) {
+                showToast(
+                    "Discord rejected swapped token (Gateway 4004) — session invalidated by Discord.",
+                    "failure"
+                );
+            }
+            return payload;
+        })
+    );
+
+    for (const [httpMod] of lookupModules(
+        withProps<{ get: (...args: any[]) => any; post: (...args: any[]) => any; del: (...args: any[]) => any }>(
+            "get",
+            "post",
+            "del"
+        )
+    )) {
+        protectionCleanups.push(
+            instead(httpMod, "post", (args, orig) => {
+                const req = args[0];
+                const rawUrl = typeof req === "string" ? req : String(req?.url ?? "");
+                if (/\/auth\/logout\b/i.test(rawUrl)) {
+                    if (isInternalTokenSwitchActive()) {
+                        return Promise.resolve({ status: 204, ok: true, body: null, text: "" });
+                    }
+                    if (isSessionLocked() || isSwappedSession()) {
+                        showToast("Log Out is disabled during active Swap/Possess.", "failure");
+                        return Promise.reject(new Error("Blocked by Discord Swap protection."));
+                    }
+                }
+                return orig(...args);
+            })
+        );
+    }
+
     if (typeof globalThis.fetch === "function") {
         const origFetch = globalThis.fetch;
         globalThis.fetch = (function (input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
@@ -693,12 +730,20 @@ export function installProtectionHooks(): void {
                 if (isInternalTokenSwitchActive()) {
                     try {
                         Object.defineProperty(this, "status", { configurable: true, value: 204 });
+                        Object.defineProperty(this, "statusText", { configurable: true, value: "No Content" });
                         Object.defineProperty(this, "readyState", { configurable: true, value: 4 });
                         Object.defineProperty(this, "responseText", { configurable: true, value: "" });
+                        Object.defineProperty(this, "response", { configurable: true, value: "" });
+                        Object.defineProperty(this, "getAllResponseHeaders", { configurable: true, value: () => "" });
+                        Object.defineProperty(this, "getResponseHeader", { configurable: true, value: () => null });
                     } catch {}
                     setTimeout(() => {
                         try {
+                            this.onreadystatechange?.(new Event("readystatechange"));
+                            this.dispatchEvent(new Event("readystatechange"));
+                            this.onload?.(new Event("load") as any);
                             this.dispatchEvent(new Event("load"));
+                            this.onloadend?.(new Event("loadend") as any);
                             this.dispatchEvent(new Event("loadend"));
                         } catch {}
                     }, 0);

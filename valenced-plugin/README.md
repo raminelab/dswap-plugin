@@ -1,4 +1,4 @@
-# Discord Swap — Valenced Mobile Plugin (`v3.2.4`)
+# Discord Swap — Valenced Mobile Plugin (`v3.2.5`)
 
 **Discord Swap** plugin for **Valenced** (Discord Mobile Android / iOS), supporting **Multi-Device Sync** across **Chrome / Firefox / Safari** browser extensions and **Vencord (Desktop / Web)**.
 
@@ -31,5 +31,5 @@ https://raminelab.github.io/dswap-plugin/
    bun --bun run build
    node scripts/pack-js-plugin.mjs
    ```
-   Output: `valenced-plugin/build/dist/com.discordswap.valenced@3.2.4.zip`
+   Output: `valenced-plugin/build/dist/com.discordswap.valenced@3.2.5.zip`
 2. Test locally over LAN or ADB (`bun --bun run serve`, or `bun --bun run serve --base-url http://127.0.0.1:8080` + `adb reverse tcp:8080 tcp:8080`).

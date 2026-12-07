@@ -48,6 +48,7 @@ export interface SyncPayloadState {
     sessionLocked?: boolean;
     swapMode?: string | null;
     eventId?: string;
+    updatedAt?: number;
 }
 
 export interface SyncPublicState {

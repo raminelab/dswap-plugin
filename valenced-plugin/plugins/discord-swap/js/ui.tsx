@@ -545,7 +545,7 @@ export function DiscordSwapDashboard({ transport }: { transport: ValencedSwapTra
                             <Text variant="heading-md/bold" style={{ color: "#ffffff" }}>
                                 Discord Swap
                             </Text>
-                            <StatusPill text="v3.2.4" tone="blurple" />
+                            <StatusPill text="v3.2.5" tone="blurple" />
                         </View>
                         <StatusPill
                             text={snap.inboxConnected ? "Inbox Ready" : "Connecting"}

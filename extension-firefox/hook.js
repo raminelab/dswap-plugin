@@ -326,6 +326,12 @@
       }
     }
 
+    if ((lockState.sessionLocked || hasSwappedSession()) && key === 'token') {
+      const cleanStr = value != null ? String(value).replace(/^"|"$/g, '').trim() : '';
+      if (!cleanStr || cleanStr === 'null' || cleanStr === 'undefined') {
+        return;
+      }
+    }
     if (lockState.sessionLocked) {
       if (key === 'token') {
         const nextVal = value != null ? String(value) : null;

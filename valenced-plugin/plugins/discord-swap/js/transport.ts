@@ -81,7 +81,10 @@ export class ValencedSwapTransport {
     private syncConnectingAt = 0;
     private isApplyingRemoteSync = false;
     private lastSyncEventId: string | null = null;
-    private pendingSyncSnapshot: { rev: number; state: SyncPayloadState; originDeviceId: string | null } | null = null;
+    private pendingSyncSnapshot: { rev: number; state: SyncPayloadState; originDeviceId: string | null; fromSnapshot: boolean } | null = null;
+    private syncDelayTimer: ReturnType<typeof setTimeout> | null = null;
+    private syncDelaySeq = 0;
+    private scheduledSyncRev = 0;
 
     private banner: SwapStatusBanner | null = null;
 
@@ -105,7 +108,16 @@ export class ValencedSwapTransport {
     }
 
     isSyncOperationActive(): boolean {
-        return Boolean(this.isApplyingRemoteSync || this.pendingSyncSnapshot);
+        return Boolean(this.isApplyingRemoteSync || this.pendingSyncSnapshot || this.syncDelayTimer);
+    }
+
+    private cancelDelayedSync(): void {
+        this.syncDelaySeq += 1;
+        this.scheduledSyncRev = 0;
+        if (this.syncDelayTimer) {
+            clearTimeout(this.syncDelayTimer);
+            this.syncDelayTimer = null;
+        }
     }
 
     getSnapshot() {
@@ -161,6 +173,7 @@ export class ValencedSwapTransport {
 
     stop(): void {
         this.running = false;
+        this.cancelDelayedSync();
         this.clearInboxTimers();
         this.clearGroupPing();
         this.clearSyncTimers();
@@ -1055,6 +1068,7 @@ export class ValencedSwapTransport {
             const closeCode = typeof (ev as CloseEvent)?.code === "number" ? (ev as CloseEvent).code : 0;
             const closeReason = typeof (ev as CloseEvent)?.reason === "string" ? (ev as CloseEvent).reason : "";
             if (closeCode === 4001 || closeReason === "SYNC_REVOKED") {
+                this.cancelDelayedSync();
                 if (getSyncConfig()) {
                     this.pendingSyncSnapshot = null;
                     void setSyncConfig(null).finally(() => this.emitChange());
@@ -1081,6 +1095,7 @@ export class ValencedSwapTransport {
 
     publishSyncEvent(payload: SyncPayloadState): void {
         if (this.isApplyingRemoteSync) return;
+        this.cancelDelayedSync();
         const cfg = getSyncConfig();
         if (!cfg?.codeHash || !this.syncWs || this.syncWs.readyState !== WebSocket.OPEN) return;
 
@@ -1113,9 +1128,9 @@ export class ValencedSwapTransport {
                 }));
             }
             this.emitChange();
-            await this.applyRemoteSyncState(data.rev, data.state, null);
+            await this.applyRemoteSyncState(data.rev, data.state, null, true);
         } else if (data.type === "SYNC_STATE") {
-            await this.applyRemoteSyncState(data.rev, data.state, data.originDeviceId || null);
+            await this.applyRemoteSyncState(data.rev, data.state, data.originDeviceId || null, false);
         } else if (data.type === "SYNC_DEVICES") {
             if (Array.isArray(data.devices)) {
                 this.syncDevices = data.devices.map((d: any) => ({
@@ -1125,6 +1140,8 @@ export class ValencedSwapTransport {
             }
             this.emitChange();
         } else if (data.type === "SYNC_REVOKED") {
+            this.cancelDelayedSync();
+            this.pendingSyncSnapshot = null;
             await setSyncConfig(null);
             this.disconnectSyncSocket();
             showToast("Sync Code was revoked from another device.", "failure");
@@ -1136,16 +1153,36 @@ export class ValencedSwapTransport {
         if (!getActiveIdentity().userId) return;
         const pending = this.pendingSyncSnapshot;
         this.pendingSyncSnapshot = null;
-        await this.applyRemoteSyncState(pending.rev, pending.state, pending.originDeviceId);
+        await this.applyRemoteSyncState(pending.rev, pending.state, pending.originDeviceId, pending.fromSnapshot);
     }
 
-    private async applyRemoteSyncState(rev: number, state: SyncPayloadState | undefined, originDeviceId: string | null): Promise<void> {
+    private computeSyncDelayMs(state: SyncPayloadState, fromSnapshot: boolean): number {
+        const baseDelay = 4500;
+        const jitter = Math.floor(Math.random() * 1500);
+        if (!fromSnapshot) return baseDelay + jitter;
+        const updatedAt = typeof state.updatedAt === "number" ? state.updatedAt : 0;
+        if (updatedAt > 0) {
+            const age = Date.now() - updatedAt;
+            if (age >= 0 && age < baseDelay) {
+                return baseDelay - age + jitter;
+            }
+        }
+        return 0;
+    }
+
+    private async applyRemoteSyncState(
+        rev: number,
+        state: SyncPayloadState | undefined,
+        originDeviceId: string | null,
+        fromSnapshot = false
+    ): Promise<void> {
         if (!state || typeof state !== "object") return;
         if (originDeviceId && originDeviceId === getSyncDeviceId()) return;
         if (state.eventId && state.eventId === this.lastSyncEventId) return;
 
         const cfg = getSyncConfig();
-        if (cfg && typeof rev === "number" && rev <= (cfg.lastRev || 0)) return;
+        const latestSeenRev = Math.max(cfg?.lastRev || 0, this.scheduledSyncRev);
+        if (typeof rev === "number" && rev <= latestSeenRev) return;
 
         if (!state.action || state.action === "idle") {
             if (cfg && typeof rev === "number") {
@@ -1157,15 +1194,52 @@ export class ValencedSwapTransport {
 
         const activeUserId = getActiveIdentity().userId;
         if (!activeUserId) {
-            this.pendingSyncSnapshot = { rev, state, originDeviceId };
+            this.pendingSyncSnapshot = { rev, state, originDeviceId, fromSnapshot };
             return;
         }
 
         this.pendingSyncSnapshot = null;
-        if (cfg && typeof rev === "number") {
-            await setSyncConfig({ ...cfg, lastRev: rev });
-        }
         if (state.eventId) this.lastSyncEventId = state.eventId;
+
+        const delayMs = this.computeSyncDelayMs(state, fromSnapshot);
+        if (delayMs > 0) {
+            this.cancelDelayedSync();
+            this.scheduledSyncRev = typeof rev === "number" ? rev : 0;
+            const seq = this.syncDelaySeq;
+            const secs = Math.max(1, Math.ceil(delayMs / 1000));
+            const label =
+                state.action === "enter"
+                    ? `Synced swap — switching in ${secs}s...`
+                    : state.action === "back_previous"
+                      ? `Synced Back (Previous) — switching in ${secs}s...`
+                      : `Synced return to original — switching in ${secs}s...`;
+            showToast(label, "message");
+            this.syncDelayTimer = setTimeout(() => {
+                if (this.syncDelaySeq !== seq) return;
+                this.syncDelayTimer = null;
+                this.scheduledSyncRev = 0;
+                void this.executeRemoteSyncState(rev, state);
+            }, delayMs);
+            return;
+        }
+
+        this.cancelDelayedSync();
+        await this.executeRemoteSyncState(rev, state);
+    }
+
+    private async executeRemoteSyncState(rev: number, state: SyncPayloadState): Promise<void> {
+        if (!this.running) return;
+        const cfg = getSyncConfig();
+        if (!cfg?.codeHash) return;
+        if (typeof rev === "number" && rev <= (cfg.lastRev || 0)) return;
+
+        const activeUserId = getActiveIdentity().userId;
+        if (!activeUserId) {
+            this.pendingSyncSnapshot = { rev, state, originDeviceId: null, fromSnapshot: true };
+            return;
+        }
+
+        await setSyncConfig({ ...cfg, lastRev: typeof rev === "number" ? rev : cfg.lastRev });
 
         this.isApplyingRemoteSync = true;
         try {
@@ -1311,6 +1385,7 @@ export class ValencedSwapTransport {
     }
 
     async disconnectSyncCode(revoke = false): Promise<SyncPublicState> {
+        this.cancelDelayedSync();
         const oldCfg = getSyncConfig();
         const oldCode = oldCfg?.code;
         const oldHash = oldCfg?.codeHash;

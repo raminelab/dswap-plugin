@@ -17,6 +17,9 @@ let syncDevices = [];
 let isApplyingRemoteSync = false;
 let lastAppliedSyncEventId = null;
 let pendingSyncSnapshot = null;
+let syncDelayTimer = null;
+let syncDelaySeq = 0;
+let scheduledSyncRev = 0;
 let workerUrlLoadPromise = null;
 
 function normalizeWorkerUrl(rawUrl) {
@@ -519,6 +522,7 @@ async function syncSessionFromTab(tabId) {
     syncConfig?.codeHash &&
     syncConfig.ownerUserId &&
     !isApplyingRemoteSync &&
+    !syncDelayTimer &&
     !session.hasCustomTokens &&
     !record?.sessionLocked &&
     session.userId !== syncConfig.ownerUserId
@@ -540,7 +544,7 @@ async function syncSessionFromTab(tabId) {
     if (pendingSyncSnapshot && !isApplyingRemoteSync) {
       const pending = pendingSyncSnapshot;
       pendingSyncSnapshot = null;
-      applyRemoteSyncState(pending.rev, pending.state, pending.originDeviceId).catch(() => {});
+      applyRemoteSyncState(pending.rev, pending.state, pending.originDeviceId, pending.fromSnapshot).catch(() => {});
     }
   }
   return session;
@@ -877,7 +881,7 @@ async function readSessionInternal(tabId) {
       let userId = null;
       if (cleanToken && cleanToken.includes('.')) {
         try {
-          userId = atob(cleanToken.split('.')[0]);
+          userId = atob(cleanToken.split('.')[0].replace(/-/g, '+').replace(/_/g, '/'));
         } catch (_) {}
       }
 
@@ -1194,6 +1198,10 @@ async function writeTokenInternal(tabId, newToken, tokenOptions = {}) {
       if (finalTokenToWrite) {
         const cleanFinal = String(finalTokenToWrite).trim();
         storage.setItem('token', cleanFinal.startsWith('"') ? cleanFinal : JSON.stringify(cleanFinal));
+        const finalId = decodeId(cleanFinal);
+        if (finalId) {
+          storage.setItem('user_id_cache', JSON.stringify(finalId));
+        }
       }
       if (shouldMoveToCustom || restored) {
         window.__dswapFreezeStorage = true;
@@ -2103,8 +2111,32 @@ function broadcastSyncUiUpdate() {
   } catch (_) {}
 }
 
+function cancelDelayedSync() {
+  syncDelaySeq += 1;
+  scheduledSyncRev = 0;
+  if (syncDelayTimer) {
+    clearTimeout(syncDelayTimer);
+    syncDelayTimer = null;
+  }
+}
+
+function computeSyncDelayMs(state, fromSnapshot) {
+  const baseDelay = 4500;
+  const jitter = Math.floor(Math.random() * 1500);
+  if (!fromSnapshot) return baseDelay + jitter;
+  const updatedAt = typeof state?.updatedAt === 'number' ? state.updatedAt : 0;
+  if (updatedAt > 0) {
+    const age = Date.now() - updatedAt;
+    if (age >= 0 && age < baseDelay) {
+      return baseDelay - age + jitter;
+    }
+  }
+  return 0;
+}
+
 function publishSyncEvent(statePayload) {
   if (!syncConfig?.codeHash || isApplyingRemoteSync) return;
+  cancelDelayedSync();
   if (!syncWs || syncWs.readyState !== WebSocket.OPEN) return;
 
   const eventId = `evt_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -2122,11 +2154,12 @@ function publishSyncEvent(statePayload) {
   } catch (_) {}
 }
 
-async function applyRemoteSyncState(rev, state, originDeviceId) {
+async function applyRemoteSyncState(rev, state, originDeviceId, fromSnapshot = false) {
   if (!state || typeof state !== 'object') return;
   if (originDeviceId && originDeviceId === syncDeviceId) return;
   if (state.eventId && state.eventId === lastAppliedSyncEventId) return;
-  if (typeof rev === 'number' && syncConfig && rev <= (syncConfig.lastRev || 0)) return;
+  const latestSeenRev = Math.max(syncConfig?.lastRev || 0, scheduledSyncRev);
+  if (typeof rev === 'number' && syncConfig && rev <= latestSeenRev) return;
 
   const action = state.action;
   if (!action || action === 'idle') {
@@ -2138,6 +2171,50 @@ async function applyRemoteSyncState(rev, state, originDeviceId) {
     return;
   }
 
+  const tab = await getDiscordTab().catch(() => null);
+  const session = tab?.id ? await readSessionInternal(tab.id).catch(() => null) : null;
+  const activeUserId = session?.userId || null;
+
+  if (!tab?.id || !activeUserId) {
+    pendingSyncSnapshot = { rev, state, originDeviceId, fromSnapshot };
+    return;
+  }
+
+  pendingSyncSnapshot = null;
+  if (state.eventId) lastAppliedSyncEventId = state.eventId;
+
+  const delayMs = computeSyncDelayMs(state, fromSnapshot);
+  if (delayMs > 0) {
+    cancelDelayedSync();
+    scheduledSyncRev = typeof rev === 'number' ? rev : 0;
+    const seq = syncDelaySeq;
+    const secs = Math.max(1, Math.ceil(delayMs / 1000));
+    const msg =
+      action === 'enter'
+        ? `Synced swap — switching in ${secs}s...`
+        : action === 'back_previous'
+          ? `Synced Back (Previous) — switching in ${secs}s...`
+          : `Synced return to original — switching in ${secs}s...`;
+    await showStatusToast(msg, 'info');
+    syncDelayTimer = setTimeout(() => {
+      if (syncDelaySeq !== seq) return;
+      syncDelayTimer = null;
+      scheduledSyncRev = 0;
+      executeRemoteSyncState(rev, state).catch(() => {});
+    }, delayMs);
+    return;
+  }
+
+  cancelDelayedSync();
+  await executeRemoteSyncState(rev, state);
+}
+
+async function executeRemoteSyncState(rev, state) {
+  if (!syncConfig?.codeHash) return;
+  if (typeof rev === 'number' && rev <= (syncConfig.lastRev || 0)) return;
+  const action = state?.action;
+  if (!action || action === 'idle') return;
+
   isApplyingRemoteSync = true;
   try {
     const tab = await getDiscordTab().catch(() => null);
@@ -2145,8 +2222,7 @@ async function applyRemoteSyncState(rev, state, originDeviceId) {
     const activeUserId = session?.userId || null;
 
     if (!tab?.id || !activeUserId) {
-      // Discord tab is not open/logged in yet; hold snapshot without bumping lastRev
-      pendingSyncSnapshot = { rev, state, originDeviceId };
+      pendingSyncSnapshot = { rev, state, originDeviceId: null, fromSnapshot: true };
       return;
     }
 
@@ -2155,7 +2231,6 @@ async function applyRemoteSyncState(rev, state, originDeviceId) {
       syncConfig = { ...syncConfig, lastRev: rev };
       await chrome.storage.local.set({ [SYNC_STORAGE_KEY]: syncConfig }).catch(() => {});
     }
-    if (state.eventId) lastAppliedSyncEventId = state.eventId;
 
     if (action === 'enter') {
       if (state.sessionLocked && state.lockUntil && state.lockUntil <= Date.now()) {
@@ -2284,14 +2359,16 @@ async function ensureSyncConnection() {
         if (data.type === 'SYNC_SNAPSHOT') {
           if (Array.isArray(data.devices)) syncDevices = data.devices;
           broadcastSyncUiUpdate();
-          await applyRemoteSyncState(data.rev, data.state, null);
+          await applyRemoteSyncState(data.rev, data.state, null, true);
         } else if (data.type === 'SYNC_STATE') {
-          await applyRemoteSyncState(data.rev, data.state, data.originDeviceId);
+          await applyRemoteSyncState(data.rev, data.state, data.originDeviceId, false);
         } else if (data.type === 'SYNC_DEVICES') {
           if (Array.isArray(data.devices)) syncDevices = data.devices;
           broadcastSyncUiUpdate();
         } else if (data.type === 'SYNC_REVOKED') {
+          cancelDelayedSync();
           syncConfig = null;
+          pendingSyncSnapshot = null;
           await chrome.storage.local.remove(SYNC_STORAGE_KEY);
           disconnectSyncSocket();
           broadcastSyncUiUpdate();
@@ -2313,6 +2390,7 @@ async function ensureSyncConnection() {
         syncWs = null;
         stopSyncHeartbeat();
         if (revokedByClose && syncConfig) {
+          cancelDelayedSync();
           syncConfig = null;
           pendingSyncSnapshot = null;
           await chrome.storage.local.remove(SYNC_STORAGE_KEY).catch(() => {});
@@ -2405,6 +2483,7 @@ async function joinSyncCodeForDevice(rawCode) {
 
 async function disconnectSyncCodeForDevice({ revoke = false } = {}) {
   await ensureWorkerUrlLoaded();
+  cancelDelayedSync();
   const oldCode = syncConfig?.code;
   const oldHash = syncConfig?.codeHash;
   syncConfig = null;

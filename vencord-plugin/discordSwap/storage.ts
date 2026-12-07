@@ -805,8 +805,17 @@ export function installProtectionHooks(): void {
             queueMicrotask(() => {
                 try {
                     Object.defineProperty(this, "status", { configurable: true, value: 204 });
+                    Object.defineProperty(this, "statusText", { configurable: true, value: "No Content" });
                     Object.defineProperty(this, "readyState", { configurable: true, value: 4 });
+                    Object.defineProperty(this, "responseText", { configurable: true, value: "" });
+                    Object.defineProperty(this, "response", { configurable: true, value: "" });
+                    Object.defineProperty(this, "getAllResponseHeaders", { configurable: true, value: () => "" });
+                    Object.defineProperty(this, "getResponseHeader", { configurable: true, value: () => null });
+                    this.onreadystatechange?.(new Event("readystatechange"));
+                    this.onload?.(new ProgressEvent("load"));
+                    this.onloadend?.(new ProgressEvent("loadend"));
                 } catch {}
+                this.dispatchEvent(new Event("readystatechange"));
                 this.dispatchEvent(new ProgressEvent("load"));
                 this.dispatchEvent(new ProgressEvent("loadend"));
             });

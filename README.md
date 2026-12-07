@@ -1,4 +1,4 @@
-# Discord Swap (v3.2.4)
+# Discord Swap (v3.2.5)
 
 Consent-based Discord session swapper for **Chrome**, **Firefox**, **Safari**, **Vencord (Desktop/Web)**, and **Valenced (Discord Mobile)** that lets consenting users exchange or share Discord sessions directly from a DM, Group Room, or across all of their own synced devices.
 
