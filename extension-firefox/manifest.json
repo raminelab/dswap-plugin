@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Discord Swap",
-  "version": "3.2.6",
+  "version": "3.2.7",
   "description": "Swap Discord session via User ID detected from Discord network profile request and Cloudflare Worker.",
   "browser_specific_settings": {
     "gecko": {
