@@ -4,6 +4,7 @@ import { Stores, onFluxEventDispatched } from "@valenced/discord/flux";
 import type { JsonStorage } from "@valenced/json-storage";
 import { lookupModule, lookupModules } from "@valenced/modules/finders";
 import { withProps } from "@valenced/modules/finders/filters";
+import { SettingListRenderer } from "@valenced/discord/modules/settings/renderer";
 import { reloadApp } from "@valenced/modules/native/app";
 import { instead } from "@valenced/patcher";
 import {
@@ -43,6 +44,19 @@ const LOGOUT_API_REGEX = /\/api\/(?:v\d+\/)?auth\/logout\b/i;
 const PROTECTION_STYLE_ID = "dswap-protection-style";
 const PROTECTED_ITEM_ATTR = "data-dswap-protected-item";
 const PROTECTED_ACTION_SELECTOR = 'button, a, li, [role="menuitem"], [tabindex="0"], [data-list-item-id], [data-tab-id]';
+
+interface NativeSettingsListProps {
+    [key: string]: unknown;
+    node?: {
+        [key: string]: unknown;
+        sections?: Array<{ [key: string]: unknown; settings?: string[] }>;
+        ListFooterComponent?: unknown;
+    };
+}
+
+interface NativeSettingsListComponent {
+    type: (props: NativeSettingsListProps) => unknown;
+}
 
 export function bindJsonStorage(storage: JsonStorage<PersistedPluginState>): void {
     storageRef = storage;
@@ -645,8 +659,73 @@ function syncProtectionUi(): void {
     scanProtectedActions(document);
 }
 
+type NativeSettingConfig = Record<
+    string,
+    {
+        useTitle?: (...args: never[]) => unknown;
+        onPress?: (...args: never[]) => unknown;
+    }
+>;
+
+function getNativeSettingsConfig(): NativeSettingConfig | undefined {
+    const [settingsStore] = lookupModule(withProps<{ sConfig?: NativeSettingConfig }>("sConfig"));
+    return settingsStore?.sConfig;
+}
+
+function isLogoutSetting(settingId: string, settingsConfig?: NativeSettingConfig): boolean {
+    if (/logout|log[\s_-]?out/i.test(settingId)) return true;
+
+    const item = settingsConfig?.[settingId];
+    const metadata = [
+        item?.useTitle?.name,
+        item?.useTitle?.toString(),
+        item?.onPress?.name,
+        item?.onPress?.toString()
+    ].join(" ");
+    return /logout|log[\s_-]?out/i.test(metadata);
+}
+
+function patchNativeSettingsList(component: unknown): void {
+    const target = component as NativeSettingsListComponent | null;
+    if (typeof target?.type !== "function") return;
+
+    protectionCleanups.push(
+        instead(target, "type", ([props], original) => {
+            if (!isSessionLocked() && !isSwappedSession()) return original(props);
+
+            const node = props?.node;
+            if (!node) return original(props);
+
+            const settingsConfig = getNativeSettingsConfig();
+            const sections = node.sections?.map(section => ({
+                ...section,
+                settings: section.settings?.filter(settingId => !isLogoutSetting(settingId, settingsConfig))
+            }));
+            const footer = node.ListFooterComponent;
+            const footerName =
+                typeof footer === "function"
+                    ? footer.name
+                    : footer && typeof footer === "object" && "displayName" in footer
+                      ? [
+                            footer.displayName,
+                            "type" in footer && typeof footer.type === "function" ? footer.type.name : ""
+                        ].join(" ")
+                      : "";
+            const filteredNode = {
+                ...node,
+                ...(sections ? { sections } : {}),
+                ...(/logout|log[\s_-]?out/i.test(footerName) ? { ListFooterComponent: undefined } : {})
+            };
+            return original({ ...props, node: filteredNode });
+        })
+    );
+}
+
 export function installProtectionHooks(): void {
     removeProtectionHooks();
+
+    patchNativeSettingsList(SettingListRenderer?.SettingsList);
+    patchNativeSettingsList(SettingListRenderer?.SearchableSettingsList);
 
     if (typeof document !== "undefined") {
         const style = document.createElement("style");
