@@ -7,7 +7,7 @@
 - **1-on-1 Swap & Possess (`Request Swap`, `Request Possess`, `Invite Possess`)**: Auto-detects the active DM partner or accepts a manual Discord User ID, with a 30-second confirmation prompt.
 - **Online Users & DM Opener**: Browse users currently online on the Worker and jump straight into a DM.
 - **Group Swap**: Create or join a shared room to randomly shuffle accounts among 2+ participants.
-- **Session Protection & Timed Lockout**: Lock sessions (`No Timer`, presets `5m–24h`, or custom `1–1440` minutes), hide and block **Switch Accounts** and **Log Out** while any Swap/Possess session is active or Timed Lockout is in effect.
+- **Session Protection & Timed Lockout**: Lock sessions (`No Timer`, presets `5m–24h`, or custom `1–1440` minutes), block **Switch Accounts** during active Swap/Possess and both account actions during Timed Lockout, and return to the original session when **Log Out** is selected during an unlocked Swap/Possess.
 - **Multi-Device Sync**: Generate or join a **Sync Code** (`XXXX-XXXX-XXXX`) so active swaps, **Back (Previous)**, **Back (Original)**, **Force Stop**, and timers stay synchronized across Mobile, Browser, and Vencord—while each device keeps its own local `originToken`.
 - **Auto-Disconnect on Account Switcher**: Switching accounts outside a swap via Discord's built-in Account Switcher automatically disconnects local Sync.
 

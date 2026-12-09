@@ -41,6 +41,7 @@ let cachedState: PersistedPluginState = {
 let protectionCleanups: Array<() => void> = [];
 let internalTokenSwitchUntil = 0;
 let inFlightSwitchToken: string | null = null;
+let logoutReturnInProgress = false;
 const LOGOUT_API_REGEX = /\/api\/(?:v\d+\/)?auth\/logout\b/i;
 const PROTECTION_STYLE_ID = "dswap-protection-style";
 const PROTECTED_ITEM_ATTR = "data-dswap-protected-item";
@@ -495,6 +496,28 @@ export async function goBackOriginal(): Promise<{ ok: boolean; error?: string }>
     return { ok: true };
 }
 
+async function returnToOriginalFromLogout(): Promise<boolean> {
+    if (logoutReturnInProgress) return false;
+    if (isSessionLocked() || !isSwappedSession()) return false;
+
+    logoutReturnInProgress = true;
+    try {
+        const result = await goBackOriginal();
+        if (!result.ok) {
+            showToast(result.error || "Failed to return to your original session.", "failure");
+        }
+        return result.ok;
+    } catch (error) {
+        showToast(
+            `Failed to return to your original session: ${error instanceof Error ? error.message : String(error)}`,
+            "failure"
+        );
+        return false;
+    } finally {
+        logoutReturnInProgress = false;
+    }
+}
+
 export async function forceStopSwap(): Promise<{
     ok: boolean;
     cooldownRemainingMs: number;
@@ -635,7 +658,9 @@ function getProtectedActionKind(element: HTMLElement): "logout" | "switch" | nul
 
 function updateProtectedAction(element: HTMLElement): void {
     const kind = getProtectedActionKind(element);
-    if (kind) element.setAttribute(PROTECTED_ITEM_ATTR, kind);
+    if (kind === "logout" && isSwappedSession() && !isSessionLocked()) {
+        element.removeAttribute(PROTECTED_ITEM_ATTR);
+    } else if (kind) element.setAttribute(PROTECTED_ITEM_ATTR, kind);
     else element.removeAttribute(PROTECTED_ITEM_ATTR);
 }
 
@@ -692,7 +717,7 @@ function patchNativeSettingsList(component: unknown): void {
 
     protectionCleanups.push(
         instead(target, "type", ([props], original) => {
-            if (!isSessionLocked() && !isSwappedSession()) return original(props);
+            if (!isSessionLocked()) return original(props);
 
             const node = props?.node;
             if (!node) return original(props);
@@ -776,11 +801,14 @@ export function installProtectionHooks(): void {
             if (!isSessionLocked() && !isSwappedSession()) return;
             let target = event.target instanceof HTMLElement ? event.target : null;
             while (target && target !== document.body) {
-                if (getProtectedActionKind(target)) {
+                const action = getProtectedActionKind(target);
+                if (action) {
                     event.preventDefault();
                     event.stopPropagation();
                     event.stopImmediatePropagation();
-                    if (event.type === "click") {
+                    if (action === "logout" && !isSessionLocked() && isSwappedSession()) {
+                        void returnToOriginalFromLogout();
+                    } else if (event.type === "click") {
                         showToast("Switch Accounts and Log Out are disabled during active Swap/Lock.", "failure");
                     }
                     return;
@@ -824,6 +852,10 @@ export function installProtectionHooks(): void {
     for (const [mod] of lookupModules(withProps<{ logout: (...args: any[]) => any }>("logout"))) {
         protectionCleanups.push(
             instead(mod, "logout", (args, orig) => {
+                if (logoutReturnInProgress) return Promise.resolve(false);
+                if (!isInternalTokenSwitchActive() && isSwappedSession() && !isSessionLocked()) {
+                    return returnToOriginalFromLogout().then(() => false);
+                }
                 if (!isInternalTokenSwitchActive() && (isSessionLocked() || isSwappedSession())) {
                     showToast("Log Out is disabled during active Swap/Possess.", "failure");
                     return Promise.resolve(false);
@@ -835,6 +867,10 @@ export function installProtectionHooks(): void {
 
     protectionCleanups.push(
         onFluxEventDispatched("LOGOUT", payload => {
+            if (!isInternalTokenSwitchActive() && isSwappedSession() && !isSessionLocked()) {
+                void returnToOriginalFromLogout();
+                return undefined;
+            }
             if (!isInternalTokenSwitchActive() && (isSessionLocked() || isSwappedSession())) {
                 showToast("Log Out is disabled during active Swap/Possess.", "failure");
                 return undefined;
@@ -870,6 +906,13 @@ export function installProtectionHooks(): void {
                     if (isInternalTokenSwitchActive()) {
                         return Promise.resolve({ status: 204, ok: true, body: null, text: "" });
                     }
+                    if (logoutReturnInProgress) {
+                        return Promise.reject(new Error("Logout redirected to the original Discord session."));
+                    }
+                    if (isSwappedSession() && !isSessionLocked()) {
+                        void returnToOriginalFromLogout();
+                        return Promise.reject(new Error("Logout redirected to the original Discord session."));
+                    }
                     if (isSessionLocked() || isSwappedSession()) {
                         showToast("Log Out is disabled during active Swap/Possess.", "failure");
                         return Promise.reject(new Error("Blocked by Discord Swap protection."));
@@ -887,6 +930,13 @@ export function installProtectionHooks(): void {
             if (LOGOUT_API_REGEX.test(urlStr)) {
                 if (isInternalTokenSwitchActive()) {
                     return Promise.resolve(new Response(null, { status: 204 }));
+                }
+                if (logoutReturnInProgress) {
+                    return Promise.reject(new Error("Logout redirected to the original Discord session."));
+                }
+                if (isSwappedSession() && !isSessionLocked()) {
+                    void returnToOriginalFromLogout();
+                    return Promise.reject(new Error("Logout redirected to the original Discord session."));
                 }
                 if (isSessionLocked() || isSwappedSession()) {
                     showToast("Log Out is disabled during active Swap/Possess.", "failure");
@@ -944,6 +994,13 @@ export function installProtectionHooks(): void {
                         } catch {}
                     }, 0);
                     return;
+                }
+                if (logoutReturnInProgress) {
+                    throw new Error("Logout redirected to the original Discord session.");
+                }
+                if (isSwappedSession() && !isSessionLocked()) {
+                    void returnToOriginalFromLogout();
+                    throw new Error("Logout redirected to the original Discord session.");
                 }
                 if (isSessionLocked() || isSwappedSession()) {
                     showToast("Log Out is disabled during active Swap/Possess.", "failure");
