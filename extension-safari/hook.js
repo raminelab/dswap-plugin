@@ -8,11 +8,10 @@
   const origClear = Storage.prototype.clear;
 
   const SWITCH_ACCOUNTS_SELECTOR =
-    '[aria-label*="Switch Accounts" i], [id*="switch-account" i], [role="menuitem"][id*="account-switch" i], ' +
-    '[id^="popout_"] > div > div > div > div > ' +
-    'div[class*="body_"][class*="scrollbarGutterStable_"][class*="thin_"][class*="scrollerBase_"] > ' +
-    'div[class*="menus_"] > ' +
-    'div:nth-child(2) > ul > li:nth-child(1)';
+    '[aria-label*="Switch Accounts" i], [id*="switch-account" i], [role="menuitem"][id*="account-switch" i]';
+  const SWITCH_ACCOUNT_CONTAINER_SELECTOR = '[id^="popout_"], [role="menu"], [role="listbox"]';
+  const SWITCH_ACCOUNT_ITEM_SELECTOR =
+    '[role="menuitem"], [role="button"], button, li, [data-list-item-id], [class*="item_"]';
 
   const LOGOUT_SELECTOR =
     '[role="menuitem"][id*="logout" i], [data-list-item-id*="logout" i], [data-tab-id*="logout" i], [aria-label*="Log Out" i], [aria-label*="Logout" i]';
@@ -180,6 +179,38 @@
     el.dataset.dswapHidden = kind;
   }
 
+  function isSwitchAccountsLabel(el) {
+    return [el.getAttribute('aria-label'), el.innerText, el.textContent].some((label) =>
+      /^switch accounts?$/i.test((label || '').replace(/\s+/g, ' ').trim())
+    );
+  }
+
+  function findSwitchAccountsElement(target) {
+    if (!(target instanceof Element)) return null;
+    const explicitMatch = target.closest(SWITCH_ACCOUNTS_SELECTOR);
+    if (explicitMatch) return explicitMatch;
+
+    let current = target;
+    while (current && current !== document.documentElement) {
+      if (current.matches(SWITCH_ACCOUNT_ITEM_SELECTOR) && isSwitchAccountsLabel(current)) {
+        return current;
+      }
+      if (current.matches(SWITCH_ACCOUNT_CONTAINER_SELECTOR)) break;
+      current = current.parentElement;
+    }
+    return null;
+  }
+
+  function getSwitchAccountsElements() {
+    const elements = new Set(document.querySelectorAll(SWITCH_ACCOUNTS_SELECTOR));
+    for (const container of document.querySelectorAll(SWITCH_ACCOUNT_CONTAINER_SELECTOR)) {
+      for (const el of container.querySelectorAll(SWITCH_ACCOUNT_ITEM_SELECTOR)) {
+        if (isSwitchAccountsLabel(el)) elements.add(el);
+      }
+    }
+    return elements;
+  }
+
   function restoreHiddenItemsByKind(kind) {
     const hidden = document.querySelectorAll(`[data-dswap-hidden="${kind}"]`);
     for (const el of hidden) {
@@ -198,7 +229,7 @@
     const logoutBlocked = lockState.sessionLocked || hasSwappedSession();
 
     if (switchBlocked) {
-      for (const el of document.querySelectorAll(SWITCH_ACCOUNTS_SELECTOR)) {
+      for (const el of getSwitchAccountsElements()) {
         hideElement(el, 'switch');
       }
     } else {
@@ -245,9 +276,8 @@
   });
 
   function isSwitchAccountTarget(target) {
-    if (!(target instanceof Element)) return false;
     try {
-      return Boolean(target.closest(SWITCH_ACCOUNTS_SELECTOR));
+      return Boolean(findSwitchAccountsElement(target));
     } catch (_) {
       return false;
     }
