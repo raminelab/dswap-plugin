@@ -1123,20 +1123,37 @@ export class SwapTransportManager {
         }
 
         if (data.type === "GROUP_COLLECT_TOKENS" && typeof data.roundId === "string") {
-            const wireToken = formatWireToken(getActiveToken());
-            if (wireToken) {
+            const submitError = async (message: string) => {
                 await this.sendSocket(
                     connId,
                     JSON.stringify({
-                        type: "GROUP_SUBMIT_TOKEN",
+                        type: "GROUP_TOKEN_ERROR",
                         roundId: data.roundId,
-                        token: wireToken
+                        message
                     })
                 );
-                const msg = `Group swap started by ${typeof data.hostName === "string" ? data.hostName : "Host"}! Shuffling...`;
-                this.setBanner("info", msg);
-                showToast(msg, "message");
+            };
+            if (isSessionLocked() || isCooldownActive()) {
+                await submitError("A participant is locked or cooling down.");
+                return;
             }
+            const wireToken = formatWireToken(getActiveToken());
+            if (!wireToken) {
+                await submitError("A participant could not read their current Discord session.");
+                return;
+            }
+            const sent = await this.sendSocket(
+                connId,
+                JSON.stringify({
+                    type: "GROUP_SUBMIT_TOKEN",
+                    roundId: data.roundId,
+                    token: wireToken
+                })
+            );
+            if (!sent) return;
+            const msg = `Group swap started by ${typeof data.hostName === "string" ? data.hostName : "Host"}! Shuffling...`;
+            this.setBanner("info", msg);
+            showToast(msg, "message");
             return;
         }
 

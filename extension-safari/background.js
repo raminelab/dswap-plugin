@@ -1653,9 +1653,13 @@ async function joinGroupRoom(rawCode, isHost = false) {
           const msg = data.message || 'Group swap error.';
           notifySwapStatus('error', msg, false, true);
         } else if (data.type === 'GROUP_COLLECT_TOKENS') {
-          const currentTab = await getDiscordTab();
-          const currentSession = await readSessionInternal(currentTab.id);
-          if (currentSession?.rawToken && socket.readyState === WebSocket.OPEN) {
+          try {
+            const currentTab = await getDiscordTab();
+            const currentSession = await readSessionInternal(currentTab.id);
+            if (!currentSession?.rawToken) {
+              throw new Error('Could not read the current Discord session.');
+            }
+            if (socket.readyState !== WebSocket.OPEN) return;
             socket.send(
               JSON.stringify({
                 type: 'GROUP_SUBMIT_TOKEN',
@@ -1667,6 +1671,16 @@ async function joinGroupRoom(rawCode, isHost = false) {
               `Group swap started by ${data.hostName || 'Host'}! Shuffling sessions...`,
               'info'
             );
+          } catch {
+            if (socket.readyState === WebSocket.OPEN) {
+              socket.send(
+                JSON.stringify({
+                  type: 'GROUP_TOKEN_ERROR',
+                  roundId: data.roundId,
+                  message: 'A participant could not read their current Discord session.'
+                })
+              );
+            }
           }
         } else if (data.type === 'GROUP_ASSIGNMENT' && data.token) {
           const currentTab = await getDiscordTab();

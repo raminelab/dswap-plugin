@@ -659,7 +659,7 @@ export function SwapDashboardModal({
             setBusyAction(true);
             try {
                 await transport.startGroupSwap(getSelectedLockMinutes());
-                showLocalStatus("Shuffling sessions among group members...", "info");
+                showLocalStatus("Waiting for the room to collect everyone's sessions...", "info");
             } catch (err) {
                 showLocalStatus(`Error: ${(err as Error)?.message || "Failed to start group swap."}`, "error");
             } finally {

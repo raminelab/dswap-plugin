@@ -670,7 +670,7 @@ export function DiscordSwapDashboard({ transport }: { transport: ValencedSwapTra
                                 setBusyAction(true);
                                 void transport
                                     .startGroupSwap(mins)
-                                    .then(() => showStatus("Shuffling sessions among group members...", "info"))
+                                    .then(() => showStatus("Waiting for the room to collect everyone's sessions...", "info"))
                                     .catch(err =>
                                         showStatus(`Error: ${(err as Error)?.message || "Failed to start group swap."}`, "error")
                                     )

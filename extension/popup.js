@@ -721,7 +721,7 @@ confirmSwapBtn.addEventListener('click', async () => {
       const lockMinutes = getSelectedLockMinutes();
       const res = await chrome.runtime.sendMessage({ action: 'START_GROUP_SWAP', lockMinutes });
       if (!res?.ok) throw new Error(res?.error || 'Failed to start group swap.');
-      showStatus('Shuffling sessions among group members...', 'info');
+      showStatus("Waiting for the room to collect everyone's sessions...", 'info');
     } catch (err) {
       updateActionButtonsState();
       showStatus(`Error: ${err.message}`, 'error');

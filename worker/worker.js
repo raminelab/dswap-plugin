@@ -3,6 +3,7 @@ import { DurableObject } from 'cloudflare:workers';
 const PRESENCE_ROOM_ID = '__presence__';
 const PRESENCE_TTL_MS = 70000;
 const PRESENCE_HEARTBEAT_MS = 25000;
+const GROUP_ROUND_TIMEOUT_MS = 20000;
 const SYNC_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // 32 chars (5 bits/char, no 0/O/1/I)
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
@@ -372,16 +373,14 @@ export class SwapRoom extends DurableObject {
 
     const entries = this.getGroupEntries();
     if (entries.length < 2) {
-      await this.ctx.storage.delete('groupRound');
-      this.broadcastGroupError(entries, 'Not enough members left in the room to complete the swap.');
+      await this.cancelGroupRound(round, entries, 'Not enough members left in the room to complete the swap.');
       return;
     }
 
     const expectedSet = new Set(round.expectedUserIds || []);
     const participants = entries.filter((e) => expectedSet.has(e.att.userId));
     if (participants.length < 2) {
-      await this.ctx.storage.delete('groupRound');
-      this.broadcastGroupError(entries, 'Group swap canceled because participants left.');
+      await this.cancelGroupRound(round, entries, 'Group swap canceled because participants left.');
       return;
     }
 
@@ -400,6 +399,7 @@ export class SwapRoom extends DurableObject {
     );
 
     await this.ctx.storage.delete('groupRound');
+    await this.ctx.storage.deleteAlarm();
     for (const p of participants) {
       p.att.roundId = null;
       p.att.submittedToken = null;
@@ -427,6 +427,35 @@ export class SwapRoom extends DurableObject {
         );
       } catch (_) {}
     }
+  }
+
+  async cancelGroupRound(round, entries, message) {
+    await this.ctx.storage.delete('groupRound');
+    await this.ctx.storage.deleteAlarm();
+    for (const entry of entries) {
+      if (entry.att.roundId !== round.roundId) continue;
+      entry.att.roundId = null;
+      entry.att.submittedToken = null;
+      entry.ws.serializeAttachment(entry.att);
+    }
+    this.broadcastGroupError(entries, message);
+  }
+
+  async alarm() {
+    const round = await this.ctx.storage.get('groupRound');
+    if (!round) return;
+
+    const deadlineAt = round.deadlineAt || round.startedAt + GROUP_ROUND_TIMEOUT_MS;
+    if (Date.now() < deadlineAt) {
+      await this.ctx.storage.setAlarm(deadlineAt);
+      return;
+    }
+
+    await this.cancelGroupRound(
+      round,
+      this.getGroupEntries(),
+      'Group swap timed out because a participant did not submit a session. Check that everyone is connected and unlocked, then try again.'
+    );
   }
 
   async handleGroupMessage(ws, data) {
@@ -476,20 +505,31 @@ export class SwapRoom extends DurableObject {
       }
 
       const existingRound = await this.ctx.storage.get('groupRound');
-      if (existingRound && Date.now() - existingRound.startedAt < 10000) {
-        ws.send(JSON.stringify({ type: 'GROUP_ERROR', message: 'A group swap is already in progress.' }));
-        return;
+      if (existingRound) {
+        const deadlineAt = existingRound.deadlineAt || existingRound.startedAt + GROUP_ROUND_TIMEOUT_MS;
+        if (Date.now() < deadlineAt) {
+          ws.send(JSON.stringify({ type: 'GROUP_ERROR', message: 'A group swap is already in progress.' }));
+          return;
+        }
+        await this.cancelGroupRound(
+          existingRound,
+          this.getGroupEntries(),
+          'The previous group swap timed out. You can start a new swap now.'
+        );
       }
 
       const roundId = Math.random().toString(36).slice(2, 10);
       const lockMinutes = Math.max(0, Math.min(1440, Math.floor(Number(data.lockMinutes) || 0)));
+      const startedAt = Date.now();
       const round = {
         roundId,
         lockMinutes,
-        startedAt: Date.now(),
+        startedAt,
+        deadlineAt: startedAt + GROUP_ROUND_TIMEOUT_MS,
         expectedUserIds: entries.map((e) => e.att.userId)
       };
       await this.ctx.storage.put('groupRound', round);
+      await this.ctx.storage.setAlarm(round.deadlineAt);
 
       for (const e of entries) {
         e.att.roundId = null;
@@ -509,9 +549,22 @@ export class SwapRoom extends DurableObject {
       return;
     }
 
+    if (data.type === 'GROUP_TOKEN_ERROR') {
+      const round = await this.ctx.storage.get('groupRound');
+      const expectedSet = new Set(round?.expectedUserIds || []);
+      if (!round || data.roundId !== round.roundId || !expectedSet.has(att.userId)) return;
+      const detail =
+        typeof data.message === 'string' && data.message.trim()
+          ? `Group swap canceled: ${data.message.trim().slice(0, 180)}`
+          : 'Group swap canceled because a participant could not submit a session.';
+      await this.cancelGroupRound(round, this.getGroupEntries(), detail);
+      return;
+    }
+
     if (data.type === 'GROUP_SUBMIT_TOKEN') {
       const round = await this.ctx.storage.get('groupRound');
-      if (!round || data.roundId !== round.roundId || !data.token) return;
+      const expectedSet = new Set(round?.expectedUserIds || []);
+      if (!round || data.roundId !== round.roundId || !expectedSet.has(att.userId) || !data.token) return;
       att.roundId = data.roundId;
       att.submittedToken = data.token;
       ws.serializeAttachment(att);

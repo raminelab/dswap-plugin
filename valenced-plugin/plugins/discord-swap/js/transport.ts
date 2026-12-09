@@ -895,15 +895,21 @@ export class ValencedSwapTransport {
             return;
         }
 
-        if (data.type === "GROUP_REQUEST_TOKENS") {
+        if (data.type === "GROUP_COLLECT_TOKENS") {
             const roundId = String(data.roundId || "");
             if (!roundId) return;
+            const reportSubmissionError = (message: string) => {
+                ws.send(JSON.stringify({ type: "GROUP_TOKEN_ERROR", roundId, message }));
+            };
             if (isSessionLocked() || isCooldownActive()) {
-                showToast("Cannot join Group Swap while locked or cooling down.", "failure");
+                reportSubmissionError("A participant is locked or cooling down.");
                 return;
             }
             const tok = formatWireToken(getActiveToken());
-            if (!tok) return;
+            if (!tok) {
+                reportSubmissionError("A participant could not read their current Discord session.");
+                return;
+            }
             ws.send(JSON.stringify({ type: "GROUP_SUBMIT_TOKEN", roundId, token: tok }));
             this.setBanner("info", "Shuffling sessions in group room...");
             return;
@@ -964,7 +970,7 @@ export class ValencedSwapTransport {
 
         this.groupWs.send(
             JSON.stringify({
-                type: "GROUP_START",
+                type: "GROUP_START_SWAP",
                 lockMinutes: clampLockMinutes(lockMinutes)
             })
         );
