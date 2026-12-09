@@ -31,6 +31,8 @@ const AuthActions = findByPropsLazy("loginToken");
 const NavigationRouter = findByPropsLazy("transitionTo");
 
 const LOCK_STYLE_ID = "dswap-lock-style";
+const PROTECTED_ITEM_ATTR = "data-dswap-protected-item";
+const PROTECTED_ACTION_SELECTOR = 'button, a, li, [role="menuitem"], [tabindex="0"], [data-list-item-id], [data-tab-id]';
 const LOGOUT_API_REGEX = /\/api\/(?:v\d+\/)?auth\/logout\b/i;
 
 let cachedStack: SavedSession[] = [];
@@ -54,6 +56,7 @@ let origFetch: typeof window.fetch | null = null;
 let origXhrOpen: typeof XMLHttpRequest.prototype.open | null = null;
 let origXhrSend: typeof XMLHttpRequest.prototype.send | null = null;
 let uiGuardHandler: ((ev: Event) => void) | null = null;
+let uiObserver: MutationObserver | null = null;
 
 export function formatUserLabel(globalName?: string | null, username?: string | null): string {
     const g = typeof globalName === "string" ? globalName.trim() : "";
@@ -392,10 +395,47 @@ export function isCooldownActive(now = Date.now()): boolean {
     return Boolean(cachedLockout?.lockedUntil && cachedLockout.lockedUntil > now);
 }
 
+function getProtectedActionKind(element: HTMLElement): "logout" | "switch" | null {
+    const attributes = [
+        element.id,
+        element.getAttribute("aria-label") || "",
+        element.getAttribute("data-list-item-id") || "",
+        element.getAttribute("data-tab-id") || ""
+    ].join(" ");
+    if (/logout|log[\s_-]?out/i.test(attributes)) return "logout";
+    if (/switch[\s_-]?accounts?/i.test(attributes)) return "switch";
+
+    const text = (element.innerText || element.textContent || "").replace(/\s+/g, " ").trim();
+    if (/^(?:log\s*out|logout)$/i.test(text)) return "logout";
+    if (/^switch\s+accounts?$/i.test(text)) return "switch";
+    return null;
+}
+
+function updateProtectedAction(element: HTMLElement): void {
+    const kind = getProtectedActionKind(element);
+    if (kind) element.setAttribute(PROTECTED_ITEM_ATTR, kind);
+    else element.removeAttribute(PROTECTED_ITEM_ATTR);
+}
+
+function scanProtectedActions(root: ParentNode): void {
+    if (root instanceof HTMLElement && root.matches(PROTECTED_ACTION_SELECTOR)) {
+        updateProtectedAction(root);
+    }
+    root.querySelectorAll<HTMLElement>(PROTECTED_ACTION_SELECTOR).forEach(updateProtectedAction);
+}
+
 function syncUiProtectionClasses(): void {
-    if (typeof document === "undefined" || !document.body) return;
-    document.body.classList.toggle("dswap-locked", isSessionLocked());
-    document.body.classList.toggle("dswap-swapped", cachedStack.length > 0);
+    if (typeof document === "undefined") return;
+    const active = isSessionLocked() || isSwappedSession();
+    document.body?.classList.toggle("dswap-locked", isSessionLocked());
+    document.body?.classList.toggle("dswap-swapped", cachedStack.length > 0);
+
+    for (const element of document.querySelectorAll<HTMLElement>(`[${PROTECTED_ITEM_ATTR}]`)) {
+        if (!active) element.removeAttribute(PROTECTED_ITEM_ATTR);
+    }
+
+    if (!active) return;
+    scanProtectedActions(document);
 }
 
 async function saveStack(stack: SavedSession[]): Promise<void> {
@@ -709,6 +749,7 @@ export function installProtectionHooks(): void {
         const style = document.createElement("style");
         style.id = LOCK_STYLE_ID;
         style.textContent = `
+            [${PROTECTED_ITEM_ATTR}],
             body.dswap-swapped [id^="popout_"] [aria-label*="Switch Accounts" i],
             body.dswap-swapped [id^="popout_"] [id*="switch-account" i],
             body.dswap-swapped [role="menuitem"][id*="account-switch" i],
@@ -733,25 +774,36 @@ export function installProtectionHooks(): void {
     }
 
     syncUiProtectionClasses();
+    if (typeof MutationObserver !== "undefined") {
+        uiObserver = new MutationObserver(records => {
+            if (!isSessionLocked() && !isSwappedSession()) return;
+            for (const record of records) {
+                if (record.target instanceof HTMLElement) {
+                    const action = record.target.closest<HTMLElement>(PROTECTED_ACTION_SELECTOR);
+                    if (action) updateProtectedAction(action);
+                }
+                for (const node of record.addedNodes) {
+                    if (node instanceof HTMLElement) scanProtectedActions(node);
+                }
+            }
+        });
+        uiObserver.observe(document.documentElement || document, { childList: true, subtree: true });
+    }
 
     uiGuardHandler = (ev: Event) => {
         if (!isSessionLocked() && !isSwappedSession()) return;
-        const target = ev.target;
-        if (!(target instanceof Element)) return;
-        const isSwitch = Boolean(
-            target.closest('[aria-label*="Switch Accounts" i], [id*="switch-account" i], [role="menuitem"][id*="account-switch" i]')
-        );
-        const isLogout =
-            (isSessionLocked() || isSwappedSession()) &&
-            Boolean(target.closest('[role="menuitem"][id*="logout" i], [data-list-item-id*="logout" i], [data-tab-id*="logout" i], [aria-label*="Log Out" i], [aria-label*="Logout" i]'));
-
-        if (isSwitch || isLogout) {
-            ev.preventDefault();
-            ev.stopPropagation();
-            ev.stopImmediatePropagation();
-            if (ev.type === "click") {
-                showToast("Switch Accounts and Log Out are disabled during active Swap/Lock.", "failure");
+        let target = ev.target instanceof HTMLElement ? ev.target : null;
+        while (target && target !== document.body) {
+            if (getProtectedActionKind(target)) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                ev.stopImmediatePropagation();
+                if (ev.type === "click") {
+                    showToast("Switch Accounts and Log Out are disabled during active Swap/Lock.", "failure");
+                }
+                return;
             }
+            target = target.parentElement;
         }
     };
     document.addEventListener("pointerdown", uiGuardHandler, true);
@@ -845,6 +897,11 @@ export function removeProtectionHooks(): void {
         document.removeEventListener("click", uiGuardHandler, true);
         uiGuardHandler = null;
     }
+    uiObserver?.disconnect();
+    uiObserver = null;
+    document.querySelectorAll(`[${PROTECTED_ITEM_ATTR}]`).forEach(element => {
+        element.removeAttribute(PROTECTED_ITEM_ATTR);
+    });
     if (origFetch) {
         window.fetch = origFetch;
         origFetch = null;

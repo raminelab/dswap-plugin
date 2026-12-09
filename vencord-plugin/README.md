@@ -6,7 +6,7 @@ Supports full feature parity and cross-compatibility with Chrome, Firefox, and S
 - **1-on-1 Swap / Request Possess / Invite Possess**
 - **Online Users Directory + Direct Open/Create DM** (`GET /online` + `POST /api/v9/users/@me/channels`)
 - **Random Group Swap Rooms**
-- **Timed Lockout & Force Stop** + Switch Accounts / Log Out protection
+- **Timed Lockout & Force Stop** + hide and block Switch Accounts / Log Out during active Swap/Possess
 - **Chained Session Navigation** (`Back (Previous)` & `Back (Original)`)
 - **Settings**: Custom **Worker URL**, **Auto-Accept** (with confirmation warning before enabling), and **Auto-Reject**
 

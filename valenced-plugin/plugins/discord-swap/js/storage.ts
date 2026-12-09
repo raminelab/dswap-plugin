@@ -40,6 +40,9 @@ let protectionCleanups: Array<() => void> = [];
 let internalTokenSwitchUntil = 0;
 let inFlightSwitchToken: string | null = null;
 const LOGOUT_API_REGEX = /\/api\/(?:v\d+\/)?auth\/logout\b/i;
+const PROTECTION_STYLE_ID = "dswap-protection-style";
+const PROTECTED_ITEM_ATTR = "data-dswap-protected-item";
+const PROTECTED_ACTION_SELECTOR = 'button, a, li, [role="menuitem"], [tabindex="0"], [data-list-item-id], [data-tab-id]';
 
 export function bindJsonStorage(storage: JsonStorage<PersistedPluginState>): void {
     storageRef = storage;
@@ -280,11 +283,13 @@ export function getSyncDeviceId(): string {
 async function saveStack(stack: SavedSession[]): Promise<void> {
     cachedState = { ...cachedState, stack: stack.slice(0, MAX_SESSION_STACK) };
     await persistAll();
+    syncProtectionUi();
 }
 
 async function saveLockout(lockout: LockRecord | null): Promise<void> {
     cachedState = { ...cachedState, lockout };
     await persistAll();
+    syncProtectionUi();
 }
 
 async function applyTokenOnDiscord(cleanToken: string): Promise<void> {
@@ -597,8 +602,112 @@ export async function openOrCreateDmChannel(
     return { channelId, targetUserId: recipientId, targetName };
 }
 
+function getProtectedActionKind(element: HTMLElement): "logout" | "switch" | null {
+    const attributes = [
+        element.id,
+        element.getAttribute("aria-label") || "",
+        element.getAttribute("data-list-item-id") || "",
+        element.getAttribute("data-tab-id") || ""
+    ].join(" ");
+    if (/logout|log[\s_-]?out/i.test(attributes)) return "logout";
+    if (/switch[\s_-]?accounts?/i.test(attributes)) return "switch";
+
+    const text = (element.innerText || element.textContent || "").replace(/\s+/g, " ").trim();
+    if (/^(?:log\s*out|logout)$/i.test(text)) return "logout";
+    if (/^switch\s+accounts?$/i.test(text)) return "switch";
+    return null;
+}
+
+function updateProtectedAction(element: HTMLElement): void {
+    const kind = getProtectedActionKind(element);
+    if (kind) element.setAttribute(PROTECTED_ITEM_ATTR, kind);
+    else element.removeAttribute(PROTECTED_ITEM_ATTR);
+}
+
+function scanProtectedActions(root: ParentNode): void {
+    if (root instanceof HTMLElement && root.matches(PROTECTED_ACTION_SELECTOR)) {
+        updateProtectedAction(root);
+    }
+    root.querySelectorAll<HTMLElement>(PROTECTED_ACTION_SELECTOR).forEach(updateProtectedAction);
+}
+
+function syncProtectionUi(): void {
+    if (typeof document === "undefined") return;
+    const active = isSessionLocked() || isSwappedSession();
+    document.body?.classList.toggle("dswap-locked", isSessionLocked());
+    document.body?.classList.toggle("dswap-swapped", isSwappedSession());
+
+    for (const element of document.querySelectorAll<HTMLElement>(`[${PROTECTED_ITEM_ATTR}]`)) {
+        if (!active) element.removeAttribute(PROTECTED_ITEM_ATTR);
+    }
+
+    if (!active) return;
+    scanProtectedActions(document);
+}
+
 export function installProtectionHooks(): void {
     removeProtectionHooks();
+
+    if (typeof document !== "undefined") {
+        const style = document.createElement("style");
+        style.id = PROTECTION_STYLE_ID;
+        style.textContent = `
+            [${PROTECTED_ITEM_ATTR}] {
+                display: none !important;
+                pointer-events: none !important;
+            }
+        `;
+        (document.head || document.documentElement).appendChild(style);
+        syncProtectionUi();
+
+        if (typeof MutationObserver !== "undefined") {
+            const observer = new MutationObserver(records => {
+                if (!isSessionLocked() && !isSwappedSession()) return;
+                for (const record of records) {
+                    if (record.target instanceof HTMLElement) {
+                        const action = record.target.closest<HTMLElement>(PROTECTED_ACTION_SELECTOR);
+                        if (action) updateProtectedAction(action);
+                    }
+                    for (const node of record.addedNodes) {
+                        if (node instanceof HTMLElement) scanProtectedActions(node);
+                    }
+                }
+            });
+            observer.observe(document.documentElement || document, { childList: true, subtree: true });
+            protectionCleanups.push(() => observer.disconnect());
+        }
+
+        protectionCleanups.push(() => {
+            document.getElementById(PROTECTION_STYLE_ID)?.remove();
+            document.querySelectorAll(`[${PROTECTED_ITEM_ATTR}]`).forEach(element => {
+                element.removeAttribute(PROTECTED_ITEM_ATTR);
+            });
+            document.body?.classList.remove("dswap-locked", "dswap-swapped");
+        });
+
+        const uiGuard = (event: Event) => {
+            if (!isSessionLocked() && !isSwappedSession()) return;
+            let target = event.target instanceof HTMLElement ? event.target : null;
+            while (target && target !== document.body) {
+                if (getProtectedActionKind(target)) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    event.stopImmediatePropagation();
+                    if (event.type === "click") {
+                        showToast("Switch Accounts and Log Out are disabled during active Swap/Lock.", "failure");
+                    }
+                    return;
+                }
+                target = target.parentElement;
+            }
+        };
+        document.addEventListener("pointerdown", uiGuard, true);
+        document.addEventListener("click", uiGuard, true);
+        protectionCleanups.push(() => {
+            document.removeEventListener("pointerdown", uiGuard, true);
+            document.removeEventListener("click", uiGuard, true);
+        });
+    }
 
     // Block Account Switcher & Logout during active Swap / Timed Lockout
     for (const [mod] of lookupModules(withProps<{ switchAccountToken: (...args: any[]) => any }>("switchAccountToken"))) {
