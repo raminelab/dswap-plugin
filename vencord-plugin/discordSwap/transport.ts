@@ -1332,14 +1332,15 @@ export class SwapTransportManager {
         const baseDelay = 4500;
         const jitter = Math.floor(Math.random() * 1500);
         if (!fromSnapshot) return baseDelay + jitter;
+        const minimumSnapshotDelay = 2500;
         const updatedAt = typeof state.updatedAt === "number" ? state.updatedAt : 0;
         if (updatedAt > 0) {
             const age = Date.now() - updatedAt;
             if (age >= 0 && age < baseDelay) {
-                return baseDelay - age + jitter;
+                return Math.max(minimumSnapshotDelay, baseDelay - age + jitter);
             }
         }
-        return 0;
+        return minimumSnapshotDelay + jitter;
     }
 
     private async applyRemoteSyncState(

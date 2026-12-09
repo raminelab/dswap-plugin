@@ -98,6 +98,8 @@ You only need a free Cloudflare account and Node.js installed.
 4. Once linked (`Synced (N)`), the code persists across restarts and offline periods. Any swap, return (**Back Previous** / **Back Original**), **Force Stop**, or lockout expiration performed on one device automatically syncs to all connected devices—and any device that was offline catches up automatically upon reconnecting.
 5. Click **Disconnect** to unlink a single device, or **Revoke Code** to invalidate the code across all devices.
 
+Remote sync changes apply after a short safety delay to avoid rapid session switching. Live updates wait about **4.5–6 seconds**; reconnect snapshots wait at least **2.5 seconds**.
+
 ---
 
 ## Quick Tips
