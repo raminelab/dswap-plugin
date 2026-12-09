@@ -2,6 +2,8 @@
 
 Consent-based Discord session swapper for **Chrome**, **Firefox**, **Safari**, **Vencord (Desktop/Web)**, and **Valenced (Discord Mobile)** that lets consenting users exchange or share Discord sessions directly from a DM, Group Room, or across all of their own synced devices.
 
+> **Account access warning:** While a swap or possession session is active, another person may be able to use the account. Only use this with people who have clearly agreed, and never share access to an account you do not own or have permission to use.
+
 ## Features
 
 - **Multi-Device Sync (Sync Code)**: Link all of your own devices (Browser Extension, Vencord Desktop, and Valenced Mobile) with a unique server-validated **Sync Code** (`XXXX-XXXX-XXXX`). Each device preserves its own original login token locally while mirroring active swaps, timers, **Back (Previous)**, **Back (Original)**, **Force Stop**, and catching up automatically when an offline device comes back online. Using Discord's built-in Account Switcher outside a swap automatically disconnects Sync locally.
@@ -19,7 +21,9 @@ Consent-based Discord session swapper for **Chrome**, **Firefox**, **Safari**, *
 
 ### 1. Deploy Your Relay Server (Cloudflare Worker)
 
-You only need a free Cloudflare account and Node.js installed.
+**You do not need to deploy your own Worker for normal use.** The extensions and plugins already connect to the project's default Worker. Deploy a separate Worker only if you want to operate your own server; in that case, everyone connecting together must use its URL.
+
+To deploy your own Worker, you need a free Cloudflare account and Node.js installed:
 
 1. Open a terminal in the `worker` folder:
    ```bash
