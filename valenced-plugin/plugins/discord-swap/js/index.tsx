@@ -17,6 +17,7 @@ import {
     isSessionLocked,
     loadPersistedState,
     removeProtectionHooks,
+    setLogoutReturnHandler,
     setSyncConfig,
     showToast
 } from "./storage";
@@ -42,6 +43,13 @@ export default plugin<{ jsonStorage: PersistedPluginState }>({
         bindJsonStorage(api.jsonStorage);
         await loadPersistedState();
         transport.emitChange();
+        setLogoutReturnHandler(async () => {
+            if (isSessionLocked() || !hasSavedCustomSessions()) {
+                await transport.performLocalForceStop();
+                return { ok: true };
+            }
+            return transport.performLocalGoBackOriginal();
+        });
         installProtectionHooks();
         api.cleanup(
             registerChatBarSwapButton(() => {

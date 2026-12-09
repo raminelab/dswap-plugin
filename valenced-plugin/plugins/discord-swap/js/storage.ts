@@ -8,6 +8,7 @@ import { SettingListRenderer } from "@valenced/discord/modules/settings/renderer
 import { isSettingsModulesLoaded, onSettingsModulesLoaded } from "@valenced/discord/modules/settings";
 import { reloadApp } from "@valenced/modules/native/app";
 import { instead } from "@valenced/patcher";
+import { cloneElement, isValidElement, type ReactNode } from "react";
 import {
     type AllModes,
     cleanRawToken,
@@ -42,6 +43,7 @@ let protectionCleanups: Array<() => void> = [];
 let internalTokenSwitchUntil = 0;
 let inFlightSwitchToken: string | null = null;
 let logoutReturnInProgress = false;
+let logoutReturnHandler: (() => Promise<{ ok: boolean; error?: string }>) | null = null;
 const LOGOUT_API_REGEX = /\/api\/(?:v\d+\/)?auth\/logout\b/i;
 const PROTECTION_STYLE_ID = "dswap-protection-style";
 const PROTECTED_ITEM_ATTR = "data-dswap-protected-item";
@@ -60,8 +62,17 @@ interface NativeSettingsListComponent {
     type: (props: NativeSettingsListProps) => unknown;
 }
 
+interface NativeFooterElementProps {
+    children?: ReactNode;
+    onPress?: (...args: never[]) => unknown;
+}
+
 export function bindJsonStorage(storage: JsonStorage<PersistedPluginState>): void {
     storageRef = storage;
+}
+
+export function setLogoutReturnHandler(handler: () => Promise<{ ok: boolean; error?: string }>): void {
+    logoutReturnHandler = handler;
 }
 
 export function isInternalTokenSwitchActive(): boolean {
@@ -244,6 +255,10 @@ export function getSessionStack(): SavedSession[] {
 
 export function hasSavedCustomSessions(): boolean {
     return cachedState.stack.length > 0;
+}
+
+function hasReturnSessionToken(): boolean {
+    return Boolean(cleanRawToken(cachedState.stack[0]?.rawToken || cachedState.lockout?.originalToken));
 }
 
 export function getSavedSessionCount(): number {
@@ -498,13 +513,20 @@ export async function goBackOriginal(): Promise<{ ok: boolean; error?: string }>
 
 async function returnToOriginalFromLogout(): Promise<boolean> {
     if (logoutReturnInProgress) return false;
-    if (isSessionLocked() || !isSwappedSession()) return false;
+    if (!hasReturnSessionToken()) return false;
 
     logoutReturnInProgress = true;
     try {
-        const result = await goBackOriginal();
+        const result = logoutReturnHandler
+            ? await logoutReturnHandler()
+            : isSessionLocked() || cachedState.stack.length === 0
+              ? await forceStopSwap()
+              : await goBackOriginal();
         if (!result.ok) {
-            showToast(result.error || "Failed to return to your original session.", "failure");
+            showToast(
+                ("error" in result && result.error) || "Failed to return to your original session.",
+                "failure"
+            );
         }
         return result.ok;
     } catch (error) {
@@ -658,7 +680,7 @@ function getProtectedActionKind(element: HTMLElement): "logout" | "switch" | nul
 
 function updateProtectedAction(element: HTMLElement): void {
     const kind = getProtectedActionKind(element);
-    if (kind === "logout" && isSwappedSession() && !isSessionLocked()) {
+    if (kind === "logout" && hasReturnSessionToken()) {
         element.removeAttribute(PROTECTED_ITEM_ATTR);
     } else if (kind) element.setAttribute(PROTECTED_ITEM_ATTR, kind);
     else element.removeAttribute(PROTECTED_ITEM_ATTR);
@@ -711,13 +733,36 @@ function isLogoutSetting(settingId: string, settingsConfig?: NativeSettingConfig
     return /logout|log[\s_-]?out/i.test(metadata);
 }
 
+function getNativeNodeText(node: ReactNode): string {
+    if (typeof node === "string" || typeof node === "number") return String(node);
+    if (Array.isArray(node)) return node.map(getNativeNodeText).join(" ");
+    if (isValidElement<{ children?: ReactNode }>(node)) return getNativeNodeText(node.props.children);
+    return "";
+}
+
+function interceptNativeLogoutPresses(node: ReactNode): ReactNode {
+    if (Array.isArray(node)) return node.map(interceptNativeLogoutPresses);
+    if (!isValidElement<NativeFooterElementProps>(node)) return node;
+
+    const children = interceptNativeLogoutPresses(node.props.children);
+    const props: Partial<NativeFooterElementProps> = {};
+    if (node.props.onPress && /\blog\s*out\b|\blogout\b/i.test(getNativeNodeText(children))) {
+        props.onPress = () => void returnToOriginalFromLogout();
+    }
+    if (children !== node.props.children) props.children = children;
+    if (Object.keys(props).length === 0) return node;
+    return cloneElement(node, props);
+}
+
 function patchNativeSettingsList(component: unknown): void {
     const target = component as NativeSettingsListComponent | null;
     if (typeof target?.type !== "function") return;
 
     protectionCleanups.push(
         instead(target, "type", ([props], original) => {
-            if (!isSessionLocked()) return original(props);
+            const hasReturnToken = hasReturnSessionToken();
+            const shouldHideLogout = isSessionLocked() && !hasReturnToken;
+            if (!isSessionLocked() && !hasReturnToken) return original(props);
 
             const node = props?.node;
             if (!node) return original(props);
@@ -725,7 +770,9 @@ function patchNativeSettingsList(component: unknown): void {
             const settingsConfig = getNativeSettingsConfig();
             const sections = node.sections?.map(section => ({
                 ...section,
-                settings: section.settings?.filter(settingId => !isLogoutSetting(settingId, settingsConfig))
+                settings: section.settings?.filter(
+                    settingId => !shouldHideLogout || !isLogoutSetting(settingId, settingsConfig)
+                )
             }));
             const footer = node.ListFooterComponent;
             const footerName =
@@ -737,20 +784,47 @@ function patchNativeSettingsList(component: unknown): void {
                             "type" in footer && typeof footer.type === "function" ? footer.type.name : ""
                         ].join(" ")
                       : "";
+            const isLogoutFooter = /logout|log[\s_-]?out/i.test(footerName);
             const filteredNode = {
                 ...node,
                 ...(sections ? { sections } : {}),
-                ...(/logout|log[\s_-]?out/i.test(footerName) ? { ListFooterComponent: undefined } : {})
+                ...(isLogoutFooter && shouldHideLogout ? { ListFooterComponent: undefined } : {}),
+                ...(hasReturnToken && typeof footer === "function"
+                    ? {
+                          ListFooterComponent: (props: Record<string, unknown>) =>
+                              interceptNativeLogoutPresses(footer(props) as ReactNode)
+                      }
+                    : {})
             };
             return original({ ...props, node: filteredNode });
         })
     );
 }
 
+function patchNativeLogoutSettingActions(settingsConfig?: NativeSettingConfig): void {
+    if (!settingsConfig) return;
+    for (const [settingId, item] of Object.entries(settingsConfig)) {
+        if (!isLogoutSetting(settingId, settingsConfig) || typeof item.onPress !== "function") continue;
+        const originalOnPress = item.onPress;
+        const wrappedOnPress = (...args: never[]) => {
+            if (hasReturnSessionToken()) {
+                void returnToOriginalFromLogout();
+                return;
+            }
+            return originalOnPress(...args);
+        };
+        item.onPress = wrappedOnPress;
+        protectionCleanups.push(() => {
+            if (item.onPress === wrappedOnPress) item.onPress = originalOnPress;
+        });
+    }
+}
+
 export function installProtectionHooks(): void {
     removeProtectionHooks();
 
     const patchSettingsLists = () => {
+        patchNativeLogoutSettingActions(getNativeSettingsConfig());
         patchNativeSettingsList(SettingListRenderer?.SettingsList);
         patchNativeSettingsList(SettingListRenderer?.SearchableSettingsList);
     };
@@ -806,7 +880,7 @@ export function installProtectionHooks(): void {
                     event.preventDefault();
                     event.stopPropagation();
                     event.stopImmediatePropagation();
-                    if (action === "logout" && !isSessionLocked() && isSwappedSession()) {
+                    if (action === "logout" && hasReturnSessionToken()) {
                         void returnToOriginalFromLogout();
                     } else if (event.type === "click") {
                         showToast("Switch Accounts and Log Out are disabled during active Swap/Lock.", "failure");
@@ -824,7 +898,7 @@ export function installProtectionHooks(): void {
         });
     }
 
-    // Block Account Switcher & Logout during active Swap / Timed Lockout
+    // Block account switching and route logout to the saved original session.
     for (const [mod] of lookupModules(withProps<{ switchAccountToken: (...args: any[]) => any }>("switchAccountToken"))) {
         protectionCleanups.push(
             instead(mod, "switchAccountToken", (args, orig) => {
@@ -853,7 +927,7 @@ export function installProtectionHooks(): void {
         protectionCleanups.push(
             instead(mod, "logout", (args, orig) => {
                 if (logoutReturnInProgress) return Promise.resolve(false);
-                if (!isInternalTokenSwitchActive() && isSwappedSession() && !isSessionLocked()) {
+                if (!isInternalTokenSwitchActive() && hasReturnSessionToken()) {
                     return returnToOriginalFromLogout().then(() => false);
                 }
                 if (!isInternalTokenSwitchActive() && (isSessionLocked() || isSwappedSession())) {
@@ -867,7 +941,7 @@ export function installProtectionHooks(): void {
 
     protectionCleanups.push(
         onFluxEventDispatched("LOGOUT", payload => {
-            if (!isInternalTokenSwitchActive() && isSwappedSession() && !isSessionLocked()) {
+            if (!isInternalTokenSwitchActive() && hasReturnSessionToken()) {
                 void returnToOriginalFromLogout();
                 return undefined;
             }
@@ -909,7 +983,7 @@ export function installProtectionHooks(): void {
                     if (logoutReturnInProgress) {
                         return Promise.reject(new Error("Logout redirected to the original Discord session."));
                     }
-                    if (isSwappedSession() && !isSessionLocked()) {
+                    if (hasReturnSessionToken()) {
                         void returnToOriginalFromLogout();
                         return Promise.reject(new Error("Logout redirected to the original Discord session."));
                     }
@@ -934,7 +1008,7 @@ export function installProtectionHooks(): void {
                 if (logoutReturnInProgress) {
                     return Promise.reject(new Error("Logout redirected to the original Discord session."));
                 }
-                if (isSwappedSession() && !isSessionLocked()) {
+                if (hasReturnSessionToken()) {
                     void returnToOriginalFromLogout();
                     return Promise.reject(new Error("Logout redirected to the original Discord session."));
                 }
@@ -998,7 +1072,7 @@ export function installProtectionHooks(): void {
                 if (logoutReturnInProgress) {
                     throw new Error("Logout redirected to the original Discord session.");
                 }
-                if (isSwappedSession() && !isSessionLocked()) {
+                if (hasReturnSessionToken()) {
                     void returnToOriginalFromLogout();
                     throw new Error("Logout redirected to the original Discord session.");
                 }
