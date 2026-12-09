@@ -1,14 +1,14 @@
 {
   "format": 1,
   "name": "Discord Swap Valenced Repository",
-  "description": "Official Valenced mobile plugin repository for Discord Swap (v3.2.5) with Multi-Device Sync.",
+  "description": "Official Valenced mobile plugin repository for Discord Swap (v3.2.6) with Multi-Device Sync.",
   "plugins": {
     "com.discordswap.valenced": {
       "name": "Discord Swap",
       "description": "Consent-based 1-on-1 Swap / Possess, Online Users & DM opener, Group Swap, Timed Lockout, Auto-Accept/Reject, and Multi-Device Sync.",
       "author": "Discord Swap Contributors",
       "channels": {
-        "latest": "3.2.5"
+        "latest": "3.2.6"
       },
       "versions": {
         "3.2.0": {
@@ -40,6 +40,19 @@
         "3.2.5": {
           "url": "https://raminelab.github.io/dswap-plugin/pool/com.discordswap.valenced@3.2.5.zip",
           "sha256": "fe1c5729bf4b82005133f5dd026adee9cc1c55c246aa9b544f451bc23b4cbd2e",
+          "size": 23073,
+          "dependencies": {
+            "valenced.api": {
+              "version": ">=1 <2"
+            },
+            "discord": {
+              "version": "*"
+            }
+          }
+        },
+        "3.2.6": {
+          "url": "https://raminelab.github.io/dswap-plugin/pool/com.discordswap.valenced@3.2.6.zip",
+          "sha256": "cafcad564c851f90b55d3820ebf39e582e0d6f0cd50dbfc8ae62a6e8d9f96dde",
           "size": 23073,
           "dependencies": {
             "valenced.api": {
