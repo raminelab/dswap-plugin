@@ -4,7 +4,7 @@
   "name": "Discord Swap",
   "description": "Consent-based 1-on-1 Swap / Possess, Online Users & DM opener, Group Swap, Timed Lockout, Auto-Accept/Reject, and Multi-Device Sync.",
   "author": "Discord Swap Contributors",
-  "version": "3.2.5",
+  "version": "3.2.6",
   "dependencies": {
     "valenced.api": {
       "version": ">=1 <2"
