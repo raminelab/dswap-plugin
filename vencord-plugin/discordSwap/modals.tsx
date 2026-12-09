@@ -1,100 +1,109 @@
 /*
- * Discord Swap — React Modals (Dashboard, Online Directory, Settings & Incoming Confirmation)
+ * Discord Swap — React Modals (Unified Extension-Parity GUI)
  */
 
-import { ModalContent, ModalFooter, ModalHeader, type ModalProps, ModalRoot, ModalSize } from "@utils/modal";
+import { ModalContent, type ModalProps, ModalRoot, ModalSize } from "@utils/modal";
 import { React } from "@webpack/common";
 
 import {
     getActiveIdentity,
     getIncomingPolicy,
     getLockRecord,
-    getSavedSessionCount,
     hasSavedCustomSessions,
     isCooldownActive,
     isSessionLocked,
     openOrCreateDmChannel,
-    setIncomingPolicy,
-    showToast
+    setIncomingPolicy
 } from "./storage";
 import type { SwapTransportManager } from "./transport";
 import {
     clampLockMinutes,
     DEFAULT_WORKER_URL,
-    describeLockRule,
-    formatRemainingTime,
+    formatLockDuration,
     type IncomingSwapRequest,
-    LOCK_PRESETS,
     MODE_COPY,
     type OnlineDirectoryUser,
     type PartnerTarget,
-    REQUEST_TIMEOUT_MS,
     type SwapMode
 } from "./types";
 
-const BASE_CARD_STYLE: React.CSSProperties = {
-    background: "#232428",
-    border: "1px solid #3f4147",
-    borderRadius: "10px",
-    padding: "12px",
-    marginBottom: "12px"
+const LOCK_SELECT_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
+    { value: "0", label: "Off (No limit)" },
+    { value: "5", label: "5 minutes" },
+    { value: "15", label: "15 minutes" },
+    { value: "30", label: "30 minutes" },
+    { value: "60", label: "1 hour" },
+    { value: "180", label: "3 hours" },
+    { value: "360", label: "6 hours" },
+    { value: "720", label: "12 hours" },
+    { value: "1440", label: "24 hours (Max)" },
+    { value: "custom", label: "Custom (1-1440 min)" }
+];
+
+const MODE_PROMPTS: Record<
+    SwapMode,
+    {
+        title: string;
+        desc: (name: string, id: string, timerText: string) => string;
+        sent: (name: string) => string;
+    }
+> = {
+    swap: {
+        title: "Confirm Swap Request",
+        desc: (name, id, timerText) =>
+            `Send swap request to ${name} (${id})? Both sessions will be exchanged.${timerText}`,
+        sent: name => `Swap request sent to ${name}. Waiting for partner response (30s timeout)...`
+    },
+    request_possess: {
+        title: "Confirm Request Possess",
+        desc: (name, id, timerText) => `Request to use ${name}'s (${id}) Discord session?${timerText}`,
+        sent: name => `Possess request sent to ${name}. Waiting for partner response (30s timeout)...`
+    },
+    invite_possess: {
+        title: "Confirm Invite Possess",
+        desc: (name, id, timerText) => `Invite ${name} (${id}) to use your Discord session?${timerText}`,
+        sent: name => `Possess invite sent to ${name}. Waiting for partner response (30s timeout)...`
+    }
 };
 
-function makeButtonStyle(
-    variant: "primary" | "secondary" | "danger" | "success",
-    disabled = false
-): React.CSSProperties {
-    const bgMap = {
-        primary: "#5865f2",
-        secondary: "#3a3c41",
-        danger: "#da373c",
-        success: "#248046"
-    };
-    const colorMap = {
-        primary: "#ffffff",
-        secondary: "#f2f3f5",
-        danger: "#ffffff",
-        success: "#ffffff"
-    };
-
-    return {
-        background: bgMap[variant],
-        color: colorMap[variant],
-        border: variant === "secondary" ? "1px solid #4e5058" : "none",
-        borderRadius: "6px",
-        padding: "8px 12px",
-        fontSize: "13px",
-        fontWeight: 600,
-        cursor: disabled ? "not-allowed" : "pointer",
-        opacity: disabled ? 0.5 : 1,
-        display: "inline-flex",
-        alignItems: "center",
-        justifyContent: "center",
-        gap: "6px"
-    };
+function formatDurationPadded(ms: number): string {
+    const totalSec = Math.max(0, Math.ceil(ms / 1000));
+    const hrs = Math.floor(totalSec / 3600);
+    const mins = Math.floor((totalSec % 3600) / 60);
+    const secs = totalSec % 60;
+    return [hrs, mins, secs].map(n => String(n).padStart(2, "0")).join(":");
 }
 
-function makeBadgeStyle(kind: "green" | "red" | "amber" | "blurple" | "gray"): React.CSSProperties {
-    const palette = {
-        green: { bg: "rgba(35, 165, 90, 0.18)", fg: "#3ba55c", border: "rgba(59, 165, 92, 0.45)" },
-        red: { bg: "rgba(242, 63, 67, 0.18)", fg: "#f23f43", border: "rgba(242, 63, 67, 0.45)" },
-        amber: { bg: "rgba(240, 178, 50, 0.18)", fg: "#f0b232", border: "rgba(240, 178, 50, 0.45)" },
-        blurple: { bg: "rgba(88, 101, 242, 0.2)", fg: "#949cf7", border: "rgba(88, 101, 242, 0.45)" },
-        gray: { bg: "#1e1f22", fg: "#b5bac1", border: "#4e5058" }
-    }[kind];
+function formatMinutesLabel(minutes: number): string {
+    if (!minutes) return "";
+    if (minutes >= 60 && minutes % 60 === 0) {
+        const hrs = minutes / 60;
+        return ` (Timed Lockout: ${hrs} ${hrs === 1 ? "hour" : "hours"})`;
+    }
+    return ` (Timed Lockout: ${minutes} ${minutes === 1 ? "minute" : "minutes"})`;
+}
 
-    return {
-        display: "inline-flex",
-        alignItems: "center",
-        gap: "5px",
-        padding: "2px 8px",
-        borderRadius: "999px",
-        fontSize: "11px",
-        fontWeight: 700,
-        background: palette.bg,
-        color: palette.fg,
-        border: `1px solid ${palette.border}`
-    };
+function normalizeAndValidateWorkerUrl(rawUrl: string): string {
+    let trimmed = typeof rawUrl === "string" ? rawUrl.trim() : "";
+    if (!trimmed) throw new Error("Worker URL cannot be empty.");
+    if (/^https:\/\//i.test(trimmed)) trimmed = "wss://" + trimmed.slice("https://".length);
+    else if (/^http:\/\//i.test(trimmed)) trimmed = "ws://" + trimmed.slice("http://".length);
+    else if (!/^[a-z]+:\/\//i.test(trimmed)) trimmed = "wss://" + trimmed;
+    trimmed = trimmed.replace(/\/+$/, "");
+
+    let parsed: URL;
+    try {
+        parsed = new URL(trimmed);
+    } catch {
+        throw new Error("Invalid Worker URL format.");
+    }
+    if (parsed.protocol !== "wss:" && parsed.protocol !== "ws:") {
+        throw new Error("Worker URL must use wss://, ws://, https://, or http://.");
+    }
+    if (!parsed.hostname) {
+        throw new Error("Worker URL must include a valid hostname.");
+    }
+    return trimmed;
 }
 
 function generateRoomCode(): string {
@@ -106,6 +115,110 @@ function generateRoomCode(): string {
     return code;
 }
 
+type BtnVariant = "primary" | "secondary" | "possessReq" | "possessInv" | "danger";
+
+function btnStyle(variant: BtnVariant, options: { compact?: boolean; disabled?: boolean; flex?: number } = {}): React.CSSProperties {
+    const bg: Record<BtnVariant, string> = {
+        primary: "#5865f2",
+        secondary: "#3a3c41",
+        possessReq: "#248046",
+        possessInv: "#7c3aed",
+        danger: "#da373c"
+    };
+    const fg: Record<BtnVariant, string> = {
+        primary: "#ffffff",
+        secondary: "#dbdee1",
+        possessReq: "#ffffff",
+        possessInv: "#ffffff",
+        danger: "#ffffff"
+    };
+
+    return {
+        display: "inline-flex",
+        alignItems: "center",
+        justifyContent: "center",
+        width: options.compact ? "auto" : "100%",
+        flex: options.flex,
+        padding: options.compact ? "6px 10px" : variant === "danger" ? "8px" : "10px",
+        border: "none",
+        borderRadius: "6px",
+        fontSize: options.compact ? "11px" : variant === "danger" ? "12px" : "13px",
+        fontWeight: 600,
+        cursor: options.disabled ? "not-allowed" : "pointer",
+        opacity: options.disabled ? 0.5 : 1,
+        background: bg[variant],
+        color: fg[variant],
+        transition: "opacity 0.15s",
+        boxSizing: "border-box"
+    };
+}
+
+function badgeStyle(connected: boolean): React.CSSProperties {
+    return {
+        fontSize: "10px",
+        padding: "2px 7px",
+        borderRadius: "4px",
+        background: connected ? "#248046" : "#3a3c41",
+        color: connected ? "#ffffff" : "#b5bac1",
+        fontWeight: 600,
+        whiteSpace: "nowrap"
+    };
+}
+
+const INPUT_STYLE: React.CSSProperties = {
+    background: "#1e1f22",
+    color: "#dbdee1",
+    border: "1px solid #3f4147",
+    borderRadius: "4px",
+    padding: "7px 8px",
+    fontSize: "11px",
+    boxSizing: "border-box"
+};
+
+function renderPillSwitch(
+    checked: boolean,
+    onToggle: (next: boolean) => void,
+    options: { warn?: boolean; disabled?: boolean } = {}
+) {
+    const trackBg = checked ? (options.warn ? "#da373c" : "#248046") : "#4e5058";
+    return (
+        <button
+            type="button"
+            role="switch"
+            aria-checked={checked}
+            disabled={options.disabled}
+            onClick={() => !options.disabled && onToggle(!checked)}
+            style={{
+                position: "relative",
+                width: "36px",
+                height: "20px",
+                borderRadius: "999px",
+                border: "none",
+                background: trackBg,
+                cursor: options.disabled ? "not-allowed" : "pointer",
+                opacity: options.disabled ? 0.5 : 1,
+                flexShrink: 0,
+                padding: 0,
+                transition: "background 0.15s"
+            }}
+        >
+            <span
+                style={{
+                    position: "absolute",
+                    width: "14px",
+                    height: "14px",
+                    left: "3px",
+                    top: "3px",
+                    borderRadius: "50%",
+                    background: "#ffffff",
+                    transform: checked ? "translateX(16px)" : "translateX(0px)",
+                    transition: "transform 0.15s"
+                }}
+            />
+        </button>
+    );
+}
+
 // ─── Incoming Request Modal ──────────────────────────────────────────────────
 
 interface IncomingModalProps {
@@ -114,20 +227,45 @@ interface IncomingModalProps {
     request: IncomingSwapRequest;
 }
 
+const INCOMING_MODAL_COPY: Record<
+    SwapMode,
+    {
+        title: (name: string) => string;
+        body: string;
+        role: "sender" | "receiver";
+    }
+> = {
+    swap: {
+        title: name => `${name} wants to swap`,
+        body: "Click Accept to accept and swap your Discord session with this user.",
+        role: "receiver"
+    },
+    request_possess: {
+        title: name => `${name} wants to possess your session`,
+        body: "Click Accept to let this user use your Discord session. Your own session will remain unchanged.",
+        role: "receiver"
+    },
+    invite_possess: {
+        title: name => `${name} invites you to possess their session`,
+        body: "Click Accept to enter this user's Discord session. Your current session will switch to theirs.",
+        role: "receiver"
+    }
+};
+
 export function IncomingRequestModal({ modalProps, transport, request }: IncomingModalProps) {
     const [now, setNow] = React.useState(() => Date.now());
     const [busy, setBusy] = React.useState(false);
     const closedRef = React.useRef(false);
 
-    const copy = MODE_COPY[request.mode];
-    const remainingMs = Math.max(0, request.expiresAt - now);
-    const pct = Math.max(0, Math.min(100, (remainingMs / REQUEST_TIMEOUT_MS) * 100));
+    const copy = INCOMING_MODAL_COPY[request.mode] || INCOMING_MODAL_COPY.swap;
+    const remainingSec = Math.max(0, Math.ceil((request.expiresAt - now) / 1000));
+    const lockMins = clampLockMinutes(request.lockMinutes);
+    const lockAppliesToReceiver = request.mode === "swap" || request.mode === "invite_possess";
 
     React.useEffect(() => {
         const checkState = () => {
             const snap = transport.getSnapshot();
-            const stillExists = snap.pendingIncomingList.some(r => r.reqId === request.reqId);
-            if (!stillExists && !closedRef.current) {
+            if (!snap.pendingIncomingList.some(r => r.reqId === request.reqId) && !closedRef.current) {
                 closedRef.current = true;
                 modalProps.onClose();
             }
@@ -135,9 +273,9 @@ export function IncomingRequestModal({ modalProps, transport, request }: Incomin
 
         const unsub = transport.subscribe(checkState);
         const timer = setInterval(() => {
-            const currentNow = Date.now();
-            setNow(currentNow);
-            if (currentNow >= request.expiresAt && !closedRef.current) {
+            const cur = Date.now();
+            setNow(cur);
+            if (cur >= request.expiresAt && !closedRef.current) {
                 closedRef.current = true;
                 void transport.declineIncomingRequest(request.reqId, true);
                 modalProps.onClose();
@@ -174,70 +312,55 @@ export function IncomingRequestModal({ modalProps, transport, request }: Incomin
 
     return (
         <ModalRoot {...modalProps} size={ModalSize.SMALL}>
-            <ModalHeader separator={false}>
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", width: "100%" }}>
-                    <span style={{ color: "#ffffff", fontSize: "18px", fontWeight: 700 }}>
-                        Incoming {copy.noun}
-                    </span>
-                    <span style={makeBadgeStyle("blurple")}>{Math.ceil(remainingMs / 1000)}s left</span>
-                </div>
-            </ModalHeader>
-
-            <ModalContent>
-                <div style={{ color: "#f2f3f5", fontSize: "15px", fontWeight: 600, marginBottom: "8px" }}>
-                    {copy.incomingTitle(request.fromName)}
-                </div>
-
-                <div style={{ ...BASE_CARD_STYLE, marginBottom: "12px" }}>
-                    <div style={{ color: "#b5bac1", fontSize: "12px", marginBottom: "4px" }}>
-                        Mode: <strong style={{ color: "#f2f3f5" }}>{copy.actionLabel}</strong>
+            <ModalContent style={{ padding: 0, background: "#2b2d31", borderRadius: "10px", border: "1px solid #3f4147" }}>
+                <div style={{ padding: "18px 20px", color: "#dbdee1", fontFamily: "-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" }}>
+                    <div style={{ fontSize: "16px", fontWeight: 700, color: "#ffffff", marginBottom: "8px" }}>
+                        {copy.title(request.fromName)}
                     </div>
-                    <div style={{ color: "#b5bac1", fontSize: "12px" }}>
-                        {describeLockRule(request.mode, request.lockMinutes, "receiver")}
+                    <div style={{ fontSize: "13px", color: "#b5bac1", lineHeight: 1.45, marginBottom: "10px" }}>
+                        {copy.body}
                     </div>
-                </div>
-
-                <div
-                    style={{
-                        width: "100%",
-                        height: "6px",
-                        borderRadius: "999px",
-                        background: "#1e1f22",
-                        overflow: "hidden",
-                        marginBottom: "8px"
-                    }}
-                >
-                    <div
-                        style={{
-                            width: `${pct}%`,
-                            height: "100%",
-                            background: "#5865f2",
-                            transition: "width 0.2s linear"
-                        }}
-                    />
+                    {lockMins > 0 && (
+                        <div
+                            style={{
+                                fontSize: "12px",
+                                color: "#f0b232",
+                                background: "rgba(240, 178, 50, 0.12)",
+                                border: "1px solid rgba(240, 178, 50, 0.35)",
+                                borderRadius: "6px",
+                                padding: "8px 10px",
+                                marginBottom: "10px",
+                                lineHeight: 1.4
+                            }}
+                        >
+                            {lockAppliesToReceiver
+                                ? `Timed Lockout (${formatLockDuration(lockMins)}): you will be locked from outgoing requests and Discord Switch Accounts until the timer ends or you Force Stop.`
+                                : `Requester Timed Lockout (${formatLockDuration(lockMins)}): only the requester is locked.`}
+                        </div>
+                    )}
+                    <div style={{ fontSize: "12px", color: "#949ba4", marginBottom: "14px" }}>
+                        Expires in {remainingSec}s
+                    </div>
+                    <div style={{ display: "flex", gap: "8px" }}>
+                        <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleDecline()}
+                            style={btnStyle("secondary", { disabled: busy, flex: 1 })}
+                        >
+                            Decline
+                        </button>
+                        <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleAccept()}
+                            style={btnStyle("possessReq", { disabled: busy, flex: 1 })}
+                        >
+                            Accept
+                        </button>
+                    </div>
                 </div>
             </ModalContent>
-
-            <ModalFooter>
-                <div style={{ display: "flex", justifyContent: "flex-end", gap: "8px", width: "100%" }}>
-                    <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => void handleDecline()}
-                        style={makeButtonStyle("danger", busy)}
-                    >
-                        Decline
-                    </button>
-                    <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => void handleAccept()}
-                        style={makeButtonStyle("success", busy)}
-                    >
-                        Accept {copy.noun}
-                    </button>
-                </div>
-            </ModalFooter>
         </ModalRoot>
     );
 }
@@ -253,6 +376,8 @@ interface DashboardModalProps {
     onUpdateWorkerUrl: (nextUrl: string) => void;
 }
 
+type ConfirmKind = "request" | "force_stop" | "group_start" | "enable_auto_accept";
+
 export function SwapDashboardModal({
     modalProps,
     transport,
@@ -262,323 +387,155 @@ export function SwapDashboardModal({
     onUpdateWorkerUrl
 }: DashboardModalProps) {
     const [, setTick] = React.useState(0);
-    const [tab, setTab] = React.useState<"solo" | "online" | "group" | "settings">("solo");
+    const [activeTab, setActiveTab] = React.useState<"one" | "online" | "group">("one");
 
     const detected = React.useMemo(() => detectCurrentDmTarget(), [detectCurrentDmTarget]);
     const [targetId, setTargetId] = React.useState<string>(detected?.userId || "");
-    const [targetName, setTargetName] = React.useState<string>(detected?.name || "");
-    const [partnerOnline, setPartnerOnline] = React.useState<boolean | null>(null);
-    const [checkingOnline, setCheckingOnline] = React.useState(false);
+    const [targetName, setTargetName] = React.useState<string>(detected?.name || "User");
+    const [isTargetOnline, setIsTargetOnline] = React.useState<boolean | null>(null);
 
-    const [lockMinutes, setLockMinutes] = React.useState<number>(0);
-    const [customMinutes, setCustomMinutes] = React.useState<string>("");
-    const [joinCodeInput, setJoinCodeInput] = React.useState<string>("");
+    const [lockSelectVal, setLockSelectVal] = React.useState<string>("0");
+    const [customMinutes, setCustomMinutes] = React.useState<string>("10");
+    const [groupCodeInput, setGroupCodeInput] = React.useState<string>("");
     const [busyAction, setBusyAction] = React.useState(false);
 
     const [onlineUsers, setOnlineUsers] = React.useState<OnlineDirectoryUser[]>([]);
     const [onlineLoaded, setOnlineLoaded] = React.useState(false);
     const [onlineError, setOnlineError] = React.useState<string | null>(null);
-    const [onlineSearch, setOnlineSearch] = React.useState("");
+    const [onlineFilter, setOnlineFilter] = React.useState("");
     const [openingDmUserId, setOpeningDmUserId] = React.useState<string | null>(null);
+    const [refreshingOnline, setRefreshingOnline] = React.useState(false);
 
+    const [settingsOpen, setSettingsOpen] = React.useState(false);
     const [workerInput, setWorkerInput] = React.useState(currentWorkerUrl || DEFAULT_WORKER_URL);
-    const [confirmAutoAccept, setConfirmAutoAccept] = React.useState(false);
+    const [settingsError, setSettingsError] = React.useState<string>("");
+    const [settingsBusy, setSettingsBusy] = React.useState(false);
     const [syncJoinInput, setSyncJoinInput] = React.useState("");
     const [syncBusy, setSyncBusy] = React.useState(false);
 
+    const [confirmOpen, setConfirmOpen] = React.useState(false);
+    const [confirmKind, setConfirmKind] = React.useState<ConfirmKind>("request");
+    const [pendingActionMode, setPendingActionMode] = React.useState<SwapMode>("swap");
+
+    const [statusState, setStatusState] = React.useState<{
+        text: string;
+        variant: "info" | "success" | "error";
+    } | null>(null);
+
     const snap = transport.getSnapshot();
     const identity = getActiveIdentity();
+    const myUserId = identity.userId;
+    const myName = identity.name;
     const hasCustomTokens = hasSavedCustomSessions();
-    const savedCount = getSavedSessionCount();
     const lockRecord = getLockRecord();
     const policy = getIncomingPolicy();
     const now = Date.now();
     const locked = isSessionLocked(now);
     const cooldown = isCooldownActive(now);
+    const lockActive = locked || cooldown;
 
-    const refreshStatus = React.useCallback(
+    const showLocalStatus = React.useCallback((text: string, variant: "info" | "success" | "error" = "info") => {
+        setStatusState({ text, variant });
+    }, []);
+
+    const checkTargetStatus = React.useCallback(
         async (uid: string) => {
             const clean = uid.trim();
             if (!/^\d{15,22}$/.test(clean)) {
-                setPartnerOnline(null);
+                setIsTargetOnline(null);
                 return;
             }
-            setCheckingOnline(true);
+            const res = await transport.checkPartnerOnline(clean);
+            setIsTargetOnline(res.online);
+        },
+        [transport]
+    );
+
+    const loadOnlineUsers = React.useCallback(
+        async (silent = false) => {
+            setRefreshingOnline(true);
+            if (!silent) setOnlineError(null);
             try {
-                const res = await transport.checkPartnerOnline(clean);
-                setPartnerOnline(res.online);
+                const res = await transport.fetchOnlineUsers();
+                if (!res.ok) throw new Error(res.error || "Failed to load online users.");
+                setOnlineUsers(res.users);
+                setOnlineLoaded(true);
+                setOnlineError(null);
+            } catch (err) {
+                if (!silent) {
+                    setOnlineError((err as Error)?.message || "Failed to load online users.");
+                }
             } finally {
-                setCheckingOnline(false);
+                setRefreshingOnline(false);
             }
         },
         [transport]
     );
 
-    const refreshOnlineDirectory = React.useCallback(async () => {
-        setOnlineError(null);
-        const res = await transport.fetchOnlineUsers();
-        if (res.ok) {
-            setOnlineUsers(res.users);
-            setOnlineLoaded(true);
-        } else {
-            setOnlineError(res.error || "Failed to fetch online users.");
-        }
-    }, [transport]);
-
     React.useEffect(() => {
         const unsub = transport.subscribe(() => setTick(t => t + 1));
         const interval = setInterval(() => setTick(t => t + 1), 500);
-        void refreshOnlineDirectory();
+        void loadOnlineUsers(true);
         return () => {
             unsub();
             clearInterval(interval);
         };
-    }, [transport, refreshOnlineDirectory]);
+    }, [transport, loadOnlineUsers]);
 
     React.useEffect(() => {
         if (detected?.userId) {
             setTargetId(detected.userId);
-            setTargetName(detected.name);
-            void refreshStatus(detected.userId);
+            setTargetName(detected.name || "User");
+            void checkTargetStatus(detected.userId);
         }
-    }, [detected?.userId, detected?.name, refreshStatus]);
+    }, [detected?.userId, detected?.name, checkTargetStatus]);
 
     React.useEffect(() => {
-        if (snap.groupState.roomCode && tab === "solo") {
-            setTab("group");
+        if (snap.groupState.roomCode) {
+            setActiveTab("group");
         }
     }, [snap.groupState.roomCode]);
 
-    const effectiveLockMinutes =
-        customMinutes.trim() !== "" ? clampLockMinutes(customMinutes) : clampLockMinutes(lockMinutes);
-
-    const handleSendSolo = async (mode: SwapMode) => {
-        if (busyAction) return;
-        const cleanId = targetId.trim();
-        if (!cleanId) {
-            showToast("Open a DM or enter a Target User ID first.", "failure");
-            return;
-        }
-        setBusyAction(true);
-        try {
-            await transport.sendSwapRequest({
-                targetUserId: cleanId,
-                targetName: targetName.trim() || detected?.name || cleanId,
-                mode,
-                lockMinutes: effectiveLockMinutes
+    React.useEffect(() => {
+        if (snap.banner) {
+            setStatusState({
+                text: snap.banner.text,
+                variant:
+                    snap.banner.kind === "error"
+                        ? "error"
+                        : snap.banner.kind === "success"
+                          ? "success"
+                          : "info"
             });
-        } catch (err) {
-            const msg = (err as Error)?.message || "Failed to send request.";
-            transport.setBanner("error", msg);
-            showToast(msg, "failure");
-        } finally {
-            setBusyAction(false);
         }
+    }, [snap.banner?.timestamp, snap.banner?.text, snap.banner?.kind]);
+
+    React.useEffect(() => {
+        if (activeTab === "one" && isTargetOnline === false && targetId && !lockActive && !statusState) {
+            showLocalStatus(
+                `${targetName} is currently offline (extension/plugin not active or disconnected). Requests cannot be sent.`,
+                "error"
+            );
+        }
+    }, [activeTab, isTargetOnline, targetId, targetName, lockActive, statusState, showLocalStatus]);
+
+    const getSelectedLockMinutes = () => {
+        if (lockSelectVal === "custom") {
+            const parsed = Number.parseInt(customMinutes, 10);
+            if (!Number.isFinite(parsed) || parsed < 1) return 1;
+            return Math.min(1440, parsed);
+        }
+        return clampLockMinutes(lockSelectVal);
     };
 
-    const handleOpenDmFromOnline = async (user: OnlineDirectoryUser) => {
-        if (openingDmUserId) return;
-        setOpeningDmUserId(user.userId);
-        try {
-            const res = await openOrCreateDmChannel(user.userId, user.name);
-            setTargetId(res.targetUserId);
-            setTargetName(res.targetName);
-            setPartnerOnline(true);
-            setTab("solo");
-            showToast(`Opened DM with ${res.targetName}. Ready to Swap or Possess.`, "success");
-        } catch (err) {
-            showToast((err as Error)?.message || "Failed to open DM.", "failure");
-        } finally {
-            setOpeningDmUserId(null);
-        }
-    };
+    const showTimerSection =
+        !lockActive &&
+        (activeTab === "one" || (activeTab === "group" && Boolean(snap.groupState.connected && snap.groupState.isHost)));
 
-    const handleCreateRoom = async () => {
-        if (busyAction) return;
-        setBusyAction(true);
-        try {
-            const code = generateRoomCode();
-            await transport.joinGroupRoom(code, true);
-        } catch (err) {
-            showToast((err as Error)?.message || "Failed to create room.", "failure");
-        } finally {
-            setBusyAction(false);
-        }
-    };
-
-    const handleJoinRoom = async () => {
-        if (busyAction) return;
-        setBusyAction(true);
-        try {
-            await transport.joinGroupRoom(joinCodeInput, false);
-        } catch (err) {
-            showToast((err as Error)?.message || "Failed to join room.", "failure");
-        } finally {
-            setBusyAction(false);
-        }
-    };
-
-    const handleStartGroup = async () => {
-        if (busyAction) return;
-        setBusyAction(true);
-        try {
-            await transport.startGroupSwap(effectiveLockMinutes);
-        } catch (err) {
-            showToast((err as Error)?.message || "Failed to start group swap.", "failure");
-        } finally {
-            setBusyAction(false);
-        }
-    };
-
-    const handleSaveWorkerUrl = () => {
-        const trimmed = workerInput.trim();
-        if (!trimmed) {
-            showToast("Worker URL cannot be empty.", "failure");
-            return;
-        }
-        onUpdateWorkerUrl(trimmed);
-        showToast("Worker URL updated! Reconnecting...", "success");
-        setTimeout(() => void refreshOnlineDirectory(), 400);
-    };
-
-    const handleResetWorkerUrl = () => {
-        setWorkerInput(DEFAULT_WORKER_URL);
-        onUpdateWorkerUrl(DEFAULT_WORKER_URL);
-        showToast("Worker URL reset to default.", "success");
-        setTimeout(() => void refreshOnlineDirectory(), 400);
-    };
-
-    const handleCreateSyncCode = async () => {
-        if (syncBusy) return;
-        setSyncBusy(true);
-        try {
-            await transport.createSyncCode();
-        } catch (err) {
-            showToast((err as Error)?.message || "Failed to generate Sync Code.", "failure");
-        } finally {
-            setSyncBusy(false);
-        }
-    };
-
-    const handleJoinSyncCode = async () => {
-        if (syncBusy) return;
-        const clean = syncJoinInput.trim();
-        if (!clean) {
-            showToast("Enter a Sync Code first.", "failure");
-            return;
-        }
-        setSyncBusy(true);
-        try {
-            await transport.joinSyncCode(clean);
-            setSyncJoinInput("");
-        } catch (err) {
-            showToast((err as Error)?.message || "Failed to link Sync Code.", "failure");
-        } finally {
-            setSyncBusy(false);
-        }
-    };
-
-    const handleCopySyncCode = async () => {
-        const code = snap.syncState.code;
-        if (!code) return;
-        try {
-            await navigator.clipboard.writeText(code);
-            showToast("Sync Code copied to clipboard.", "success");
-        } catch {
-            showToast(`Sync Code: ${code}`, "message");
-        }
-    };
-
-    const handleDisconnectSync = async (revoke: boolean) => {
-        if (syncBusy) return;
-        setSyncBusy(true);
-        try {
-            await transport.disconnectSyncCode(revoke);
-        } catch (err) {
-            showToast((err as Error)?.message || "Failed to update Sync state.", "failure");
-        } finally {
-            setSyncBusy(false);
-        }
-    };
-
-    const renderTimerSelector = () => (
-        <div style={BASE_CARD_STYLE}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "8px" }}>
-                <span style={{ color: "#ffffff", fontSize: "12px", fontWeight: 700, textTransform: "uppercase" }}>
-                    Timed Lockout
-                </span>
-                <span style={{ color: "#b5bac1", fontSize: "11px" }}>
-                    {effectiveLockMinutes > 0 ? `${effectiveLockMinutes}m lock` : "No Timer"}
-                </span>
-            </div>
-
-            <div style={{ display: "flex", flexWrap: "wrap", gap: "6px", marginBottom: "8px" }}>
-                {LOCK_PRESETS.map(p => {
-                    const active = customMinutes.trim() === "" && lockMinutes === p.minutes;
-                    return (
-                        <button
-                            key={p.minutes}
-                            type="button"
-                            onClick={() => {
-                                setCustomMinutes("");
-                                setLockMinutes(p.minutes);
-                            }}
-                            style={{
-                                padding: "5px 9px",
-                                borderRadius: "6px",
-                                border: active
-                                    ? "1px solid #5865f2"
-                                    : "1px solid #4e5058",
-                                background: active ? "rgba(88, 101, 242, 0.24)" : "#1e1f22",
-                                color: active ? "#ffffff" : "#f2f3f5",
-                                fontSize: "12px",
-                                fontWeight: 600,
-                                cursor: "pointer"
-                            }}
-                        >
-                            {p.label}
-                        </button>
-                    );
-                })}
-            </div>
-
-            <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                <input
-                    type="number"
-                    min={1}
-                    max={1440}
-                    placeholder="Custom minutes (1 - 1440)"
-                    value={customMinutes}
-                    onChange={e => setCustomMinutes(e.target.value)}
-                    style={{
-                        flex: 1,
-                        padding: "6px 10px",
-                        borderRadius: "6px",
-                        border: "1px solid #4e5058",
-                        background: "#1e1f22",
-                        color: "#f2f3f5",
-                        fontSize: "12px"
-                    }}
-                />
-                {customMinutes !== "" && (
-                    <button
-                        type="button"
-                        onClick={() => setCustomMinutes("")}
-                        style={makeButtonStyle("secondary")}
-                    >
-                        Clear
-                    </button>
-                )}
-            </div>
-        </div>
-    );
-
-    const otherOnlineUsers = onlineUsers.filter(
-        u => !identity.userId || String(u.userId) !== String(identity.userId)
-    );
-    const filteredOnlineUsers = onlineSearch.trim()
+    const otherOnlineUsers = onlineUsers.filter(u => !myUserId || String(u.userId) !== String(myUserId));
+    const filteredOnlineUsers = onlineFilter.trim()
         ? otherOnlineUsers.filter(u => {
-              const q = onlineSearch.trim().toLowerCase();
+              const q = onlineFilter.trim().toLowerCase();
               return (
                   String(u.name || "").toLowerCase().includes(q) ||
                   String(u.userId || "").toLowerCase().includes(q)
@@ -586,385 +543,683 @@ export function SwapDashboardModal({
           })
         : otherOnlineUsers;
 
-    return (
-        <ModalRoot {...modalProps} size={ModalSize.MEDIUM}>
-            <ModalHeader separator={true}>
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", width: "100%", gap: "8px" }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                        <span style={{ color: "#ffffff", fontSize: "18px", fontWeight: 700 }}>
-                            Discord Swap
-                        </span>
-                        <span style={makeBadgeStyle(snap.usingNativeBridge ? "blurple" : "gray")}>
-                            {snap.usingNativeBridge ? "Native CSP-Free" : "Web"}
-                        </span>
-                    </div>
+    const handleSelectTab = (next: "one" | "online" | "group") => {
+        setActiveTab(next);
+        if (next === "group" && statusState?.text.includes("currently offline")) {
+            setStatusState(null);
+        }
+        if (next === "online") {
+            void loadOnlineUsers(false);
+        }
+    };
 
-                    <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                        <span style={makeBadgeStyle(snap.inboxConnected ? "green" : "red")}>
-                            {snap.inboxConnected ? "Inbox Ready" : "Disconnected"}
-                        </span>
-                        {!snap.inboxConnected && (
+    const handleOpenDmWithUser = async (user: OnlineDirectoryUser) => {
+        if (openingDmUserId) return;
+        setOpeningDmUserId(user.userId);
+        try {
+            const res = await openOrCreateDmChannel(user.userId, user.name);
+            setTargetId(res.targetUserId);
+            setTargetName(res.targetName || user.name || "User");
+            setIsTargetOnline(true);
+            setActiveTab("one");
+            showLocalStatus(`Opened DM with ${res.targetName}. Ready to Swap or Possess.`, "success");
+        } catch (err) {
+            showLocalStatus(`Error: ${(err as Error)?.message || "Failed to open DM."}`, "error");
+        } finally {
+            setOpeningDmUserId(null);
+        }
+    };
+
+    const handleGoBack = async (target: "previous" | "original") => {
+        const res =
+            target === "previous"
+                ? await transport.performLocalGoBackPrevious()
+                : await transport.performLocalGoBackOriginal();
+        if (!res.ok) {
+            showLocalStatus(`Error: ${res.error || "Failed to return to session."}`, "error");
+            return;
+        }
+        showLocalStatus(
+            target === "original" ? "Restoring your original session..." : "Restoring your previous session...",
+            "info"
+        );
+    };
+
+    const handleCreateRoom = async () => {
+        if (busyAction || lockActive || !myUserId) return;
+        setBusyAction(true);
+        try {
+            const code = generateRoomCode();
+            await transport.joinGroupRoom(code, true);
+            showLocalStatus(`Created group room ${code}. Share the code with partners!`, "success");
+        } catch (err) {
+            showLocalStatus(`Error: ${(err as Error)?.message || "Failed to create group room."}`, "error");
+        } finally {
+            setBusyAction(false);
+        }
+    };
+
+    const handleJoinRoom = async () => {
+        const code = groupCodeInput.trim();
+        if (!code) {
+            showLocalStatus("Enter a room code to join.", "error");
+            return;
+        }
+        if (busyAction || lockActive || !myUserId) return;
+        setBusyAction(true);
+        try {
+            await transport.joinGroupRoom(code, false);
+            setGroupCodeInput("");
+            showLocalStatus(`Joined group room ${code.toUpperCase()}.`, "success");
+        } catch (err) {
+            showLocalStatus(`Error: ${(err as Error)?.message || "Failed to join group room."}`, "error");
+        } finally {
+            setBusyAction(false);
+        }
+    };
+
+    const handleOpenConfirm = (kind: ConfirmKind, mode: SwapMode = "swap") => {
+        if (kind === "request") {
+            if (lockActive || !targetId || !snap.inboxConnected || Boolean(snap.outgoingRequest) || isTargetOnline === false) {
+                return;
+            }
+            setPendingActionMode(mode);
+        } else if (kind === "force_stop") {
+            if (!locked) return;
+        } else if (kind === "group_start") {
+            if (lockActive || !snap.groupState.connected || !snap.groupState.isHost || snap.groupState.members.length < 2) {
+                return;
+            }
+        }
+        setConfirmKind(kind);
+        setConfirmOpen(true);
+    };
+
+    const handleConfirmAction = async () => {
+        setConfirmOpen(false);
+        if (confirmKind === "force_stop") {
+            try {
+                await transport.performLocalForceStop();
+                showLocalStatus(
+                    "Force stopped. Returned to your normal session; remaining cooldown still prevents outgoing requests.",
+                    "info"
+                );
+            } catch (err) {
+                showLocalStatus(`Error: ${(err as Error)?.message || "Failed to force stop lockout."}`, "error");
+            }
+            return;
+        }
+
+        if (confirmKind === "enable_auto_accept") {
+            await applyAutoPolicy({ autoAccept: true, autoReject: false });
+            return;
+        }
+
+        if (confirmKind === "group_start") {
+            setBusyAction(true);
+            try {
+                await transport.startGroupSwap(getSelectedLockMinutes());
+                showLocalStatus("Shuffling sessions among group members...", "info");
+            } catch (err) {
+                showLocalStatus(`Error: ${(err as Error)?.message || "Failed to start group swap."}`, "error");
+            } finally {
+                setBusyAction(false);
+            }
+            return;
+        }
+
+        // 1-on-1 request
+        setBusyAction(true);
+        try {
+            await transport.sendSwapRequest({
+                targetUserId: targetId,
+                targetName: targetName || targetId,
+                mode: pendingActionMode,
+                lockMinutes: getSelectedLockMinutes()
+            });
+            showLocalStatus(MODE_PROMPTS[pendingActionMode].sent(targetName), "info");
+        } catch (err) {
+            showLocalStatus(`Error: ${(err as Error)?.message || "Failed to send request."}`, "error");
+        } finally {
+            setBusyAction(false);
+        }
+    };
+
+    const applyAutoPolicy = async (payload: { autoAccept?: boolean; autoReject?: boolean }) => {
+        setSettingsError("");
+        try {
+            const updated = await setIncomingPolicy(payload);
+            transport.emitChange();
+            if (updated.autoAccept) {
+                showLocalStatus("Auto-Accept enabled. Incoming Swap/Possess requests will be accepted automatically.", "info");
+            } else if (updated.autoReject) {
+                showLocalStatus("Auto-Reject enabled. Incoming requests will be declined automatically.", "info");
+            } else {
+                showLocalStatus("Auto-Accept / Auto-Reject disabled. Requests will prompt normally.", "info");
+            }
+        } catch (err) {
+            setSettingsError((err as Error)?.message || "Failed to update incoming request policy.");
+        }
+    };
+
+    const handleOpenSettings = () => {
+        setSettingsError("");
+        setWorkerInput(currentWorkerUrl || DEFAULT_WORKER_URL);
+        setSettingsOpen(true);
+    };
+
+    const handleSaveWorkerUrl = (reset = false) => {
+        setSettingsError("");
+        setSettingsBusy(true);
+        try {
+            const nextUrl = reset ? DEFAULT_WORKER_URL : normalizeAndValidateWorkerUrl(workerInput);
+            setWorkerInput(nextUrl);
+            onUpdateWorkerUrl(nextUrl);
+            setSettingsOpen(false);
+            setTimeout(() => void loadOnlineUsers(true), 400);
+            showLocalStatus(
+                reset ? `Worker URL reset to default (${nextUrl}).` : `Worker URL updated to ${nextUrl}.`,
+                "success"
+            );
+        } catch (err) {
+            setSettingsError((err as Error)?.message || "Failed to update Worker URL.");
+        } finally {
+            setSettingsBusy(false);
+        }
+    };
+
+    const handleGenerateSyncCode = async () => {
+        setSettingsError("");
+        setSyncBusy(true);
+        try {
+            const st = await transport.createSyncCode();
+            try {
+                await navigator.clipboard?.writeText(st.code || "");
+                showLocalStatus(`Sync Code generated & copied: ${st.code}`, "success");
+            } catch {
+                showLocalStatus(`Sync Code generated: ${st.code}`, "success");
+            }
+        } catch (err) {
+            setSettingsError((err as Error)?.message || "Failed to generate Sync Code.");
+        } finally {
+            setSyncBusy(false);
+        }
+    };
+
+    const handleJoinSyncCode = async () => {
+        setSettingsError("");
+        const clean = syncJoinInput.trim();
+        if (!clean) {
+            setSettingsError("Enter a Sync Code to join.");
+            return;
+        }
+        setSyncBusy(true);
+        try {
+            const st = await transport.joinSyncCode(clean);
+            setSyncJoinInput("");
+            showLocalStatus(`Synced with code ${st.code}.`, "success");
+        } catch (err) {
+            setSettingsError((err as Error)?.message || "Failed to join Sync Code.");
+        } finally {
+            setSyncBusy(false);
+        }
+    };
+
+    const handleCopySyncCode = async () => {
+        if (!snap.syncState.code) return;
+        try {
+            await navigator.clipboard?.writeText(snap.syncState.code);
+            showLocalStatus(`Sync Code copied: ${snap.syncState.code}`, "success");
+        } catch {
+            showLocalStatus(`Sync Code: ${snap.syncState.code}`, "info");
+        }
+    };
+
+    const handleDisconnectSync = async (revoke: boolean) => {
+        setSettingsError("");
+        setSyncBusy(true);
+        try {
+            await transport.disconnectSyncCode(revoke);
+            showLocalStatus(revoke ? "Sync Code revoked for all devices." : "Disconnected from Sync room.", "info");
+        } catch (err) {
+            setSettingsError((err as Error)?.message || "Failed to update Sync state.");
+        } finally {
+            setSyncBusy(false);
+        }
+    };
+
+    const actionDisabled =
+        lockActive ||
+        busyAction ||
+        !targetId ||
+        !snap.inboxConnected ||
+        Boolean(snap.outgoingRequest) ||
+        isTargetOnline === false;
+
+    const targetBoxText = targetId
+        ? `Target: ${targetName} (${targetId})${isTargetOnline === true ? " • Online" : isTargetOnline === false ? " • Offline" : ""}`
+        : myUserId
+          ? `Listening (ID: ${myUserId}). Open a DM to start.`
+          : "Open a logged-in Discord session.";
+
+    const confirmModalMeta = (() => {
+        const mins = getSelectedLockMinutes();
+        if (confirmKind === "force_stop") {
+            return {
+                title: "Force Stop Timed Lockout?",
+                desc: "You will return to your original Discord session immediately, but the remaining timer will still prevent sending Request Swap, Request Possess, Invite Possess, and Group Swap until it expires.",
+                btnText: "Force Stop",
+                btnVariant: "danger" as BtnVariant
+            };
+        }
+        if (confirmKind === "enable_auto_accept") {
+            return {
+                title: "Enable Auto-Accept?",
+                desc: "Anyone who sends a Swap or Possess request while Discord is open will be accepted automatically without asking for confirmation. Only enable this with people you trust.",
+                btnText: "Enable Auto-Accept",
+                btnVariant: "danger" as BtnVariant
+            };
+        }
+        if (confirmKind === "group_start") {
+            return {
+                title: "Start Random Group Swap?",
+                desc: `Randomly swap Discord sessions among all ${snap.groupState.members.length} members in room ${snap.groupState.roomCode}?${formatMinutesLabel(mins)}`,
+                btnText: "Start Swap",
+                btnVariant: "primary" as BtnVariant
+            };
+        }
+        const prompt = MODE_PROMPTS[pendingActionMode] || MODE_PROMPTS.swap;
+        return {
+            title: prompt.title,
+            desc: prompt.desc(targetName, targetId, formatMinutesLabel(mins)),
+            btnText: "Confirm",
+            btnVariant: "primary" as BtnVariant
+        };
+    })();
+
+    return (
+        <ModalRoot {...modalProps} size={ModalSize.SMALL}>
+            <ModalContent style={{ padding: 0, background: "#1e1f22", borderRadius: "8px", position: "relative" }}>
+                <div
+                    style={{
+                        padding: "16px",
+                        background: "#1e1f22",
+                        color: "#dbdee1",
+                        fontFamily: "-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
+                        minHeight: settingsOpen ? "520px" : undefined,
+                        position: "relative"
+                    }}
+                >
+                    {/* Header matching extension */}
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "10px" }}>
+                        <h2 style={{ fontSize: "14px", fontWeight: 700, color: "#ffffff", margin: 0 }}>Discord Swap</h2>
+                        <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
                             <button
                                 type="button"
-                                onClick={() => transport.reconnectInboxNow()}
-                                style={{ ...makeButtonStyle("secondary"), padding: "4px 8px", fontSize: "11px" }}
+                                title="Settings"
+                                aria-label="Settings"
+                                onClick={handleOpenSettings}
+                                style={{
+                                    background: "#2b2d31",
+                                    color: "#b5bac1",
+                                    border: "1px solid #3f4147",
+                                    borderRadius: "4px",
+                                    width: "24px",
+                                    height: "22px",
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    justifyContent: "center",
+                                    fontSize: "13px",
+                                    lineHeight: 1,
+                                    cursor: "pointer"
+                                }}
                             >
-                                Reconnect
+                                ⚙
                             </button>
-                        )}
+                            <button
+                                type="button"
+                                title={snap.inboxConnected ? "Worker Inbox Connected" : "Click to Reconnect"}
+                                onClick={() => !snap.inboxConnected && transport.reconnectInboxNow()}
+                                style={{
+                                    ...badgeStyle(snap.inboxConnected),
+                                    border: "none",
+                                    cursor: snap.inboxConnected ? "default" : "pointer"
+                                }}
+                            >
+                                {snap.inboxConnected ? "Connected" : "Offline"}
+                            </button>
+                        </div>
                     </div>
-                </div>
-            </ModalHeader>
 
-            <ModalContent>
-                <div style={{ paddingTop: "14px", paddingBottom: "8px" }}>
+                    {/* Auto-Accept / Auto-Reject Banner */}
                     {(policy.autoAccept || policy.autoReject) && (
                         <button
                             type="button"
-                            onClick={() => setTab("settings")}
+                            onClick={handleOpenSettings}
                             style={{
-                                ...BASE_CARD_STYLE,
+                                display: "block",
                                 width: "100%",
                                 textAlign: "left",
-                                cursor: "pointer",
-                                borderColor: policy.autoAccept ? "#f0b232" : "#f23f43",
-                                color: policy.autoAccept ? "#f0b232" : "#f23f43",
-                                fontSize: "12px",
-                                fontWeight: 700
+                                background: "#2b2d31",
+                                border: `1px solid ${policy.autoReject ? "#da373c" : "#f0b232"}`,
+                                color: policy.autoReject ? "#ff7b7f" : "#f0b232",
+                                borderRadius: "6px",
+                                padding: "6px 10px",
+                                fontSize: "11px",
+                                fontWeight: 600,
+                                marginBottom: "10px",
+                                cursor: "pointer"
                             }}
                         >
                             {policy.autoAccept
-                                ? "Auto-Accept is ON — Incoming Swap/Possess requests accept automatically (Click to manage)"
-                                : "Auto-Reject is ON — Incoming requests decline automatically (Click to manage)"}
+                                ? "Auto-Accept is ON — Incoming requests accept automatically (Click to change)"
+                                : "Auto-Reject is ON — Incoming requests decline automatically (Click to change)"}
                         </button>
                     )}
 
-                    {/* Current Session + Navigation / Lockout Controls */}
-                    <div style={BASE_CARD_STYLE}>
-                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "8px" }}>
-                            <div>
-                                <div style={{ color: "#b5bac1", fontSize: "11px", textTransform: "uppercase", fontWeight: 700 }}>
-                                    Active Account
-                                </div>
-                                <div style={{ color: "#ffffff", fontSize: "14px", fontWeight: 700 }}>
-                                    {identity.name}
-                                    {identity.userId && (
-                                        <span style={{ color: "#b5bac1", fontWeight: 400, fontSize: "12px", marginLeft: "6px" }}>
-                                            ({identity.userId})
-                                        </span>
-                                    )}
-                                </div>
-                            </div>
-
-                            <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                                {hasCustomTokens && (
-                                    <span style={makeBadgeStyle("amber")}>
-                                        Swapped ({savedCount})
-                                    </span>
-                                )}
-                                {locked && lockRecord && (
-                                    <span style={makeBadgeStyle("red")}>
-                                        Locked {formatRemainingTime(lockRecord.lockedUntil - now)}
-                                    </span>
-                                )}
-                                {!locked && cooldown && lockRecord && (
-                                    <span style={makeBadgeStyle("amber")}>
-                                        Cooldown {formatRemainingTime(lockRecord.lockedUntil - now)}
-                                    </span>
-                                )}
-                            </div>
-                        </div>
-
-                        {(hasCustomTokens || locked) && (
-                            <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", marginTop: "10px" }}>
-                                {!locked && hasCustomTokens && (
-                                    <>
-                                        <button
-                                            type="button"
-                                            onClick={() =>
-                                                void transport
-                                                    .performLocalGoBackPrevious()
-                                                    .then(r => !r.ok && r.error && showToast(r.error, "failure"))
-                                            }
-                                            style={makeButtonStyle("primary")}
-                                        >
-                                            Back (Previous)
-                                        </button>
-                                        <button
-                                            type="button"
-                                            onClick={() =>
-                                                void transport
-                                                    .performLocalGoBackOriginal()
-                                                    .then(r => !r.ok && r.error && showToast(r.error, "failure"))
-                                            }
-                                            style={makeButtonStyle("secondary")}
-                                        >
-                                            Back (Original)
-                                        </button>
-                                    </>
-                                )}
-
-                                {locked && (
-                                    <button
-                                        type="button"
-                                        onClick={() => void transport.performLocalForceStop()}
-                                        style={makeButtonStyle("danger")}
-                                    >
-                                        Force Stop & Return to Original
-                                    </button>
-                                )}
-                            </div>
-                        )}
-                    </div>
-
-                    {/* Pending Incoming Requests Alert */}
+                    {/* Pending Incoming Alert */}
                     {snap.pendingIncomingList.map(req => (
                         <div
                             key={req.reqId}
                             style={{
-                                ...BASE_CARD_STYLE,
-                                background: "rgba(88, 101, 242, 0.16)",
-                                borderColor: "#5865f2",
+                                background: "#2b2d31",
+                                border: "1px solid #5865f2",
+                                borderRadius: "6px",
+                                padding: "8px 10px",
+                                marginBottom: "10px",
                                 display: "flex",
-                                justifyContent: "space-between",
                                 alignItems: "center",
+                                justifyContent: "space-between",
                                 gap: "8px"
                             }}
                         >
-                            <div style={{ color: "#f2f3f5", fontSize: "13px", fontWeight: 600 }}>
-                                Pending {MODE_COPY[req.mode].noun} from <strong>{req.fromName}</strong> (
+                            <span style={{ fontSize: "11px", color: "#ffffff", fontWeight: 600 }}>
+                                Incoming {MODE_COPY[req.mode].noun} from {req.fromName} (
                                 {Math.max(0, Math.ceil((req.expiresAt - now) / 1000))}s)
-                            </div>
+                            </span>
                             <button
                                 type="button"
                                 onClick={() => onOpenIncomingModal(req)}
-                                style={makeButtonStyle("primary")}
+                                style={btnStyle("primary", { compact: true })}
                             >
-                                Review Request
+                                Review
                             </button>
                         </div>
                     ))}
 
-                    {/* Banner */}
-                    {snap.banner && (
+                    {/* 3 Navigation Tabs matching extension */}
+                    <div
+                        style={{
+                            display: "flex",
+                            gap: "6px",
+                            background: "#2b2d31",
+                            padding: "4px",
+                            borderRadius: "6px",
+                            marginBottom: "10px"
+                        }}
+                    >
+                        {(
+                            [
+                                { id: "one", label: "1-on-1" },
+                                { id: "online", label: onlineLoaded ? `Online (${otherOnlineUsers.length})` : "Online" },
+                                { id: "group", label: "Group Swap" }
+                            ] as const
+                        ).map(item => {
+                            const active = activeTab === item.id;
+                            return (
+                                <button
+                                    key={item.id}
+                                    type="button"
+                                    onClick={() => handleSelectTab(item.id)}
+                                    style={{
+                                        flex: 1,
+                                        border: "none",
+                                        borderRadius: "4px",
+                                        padding: "6px 8px",
+                                        fontSize: "11px",
+                                        fontWeight: 600,
+                                        cursor: "pointer",
+                                        background: active ? "#5865f2" : "transparent",
+                                        color: active ? "#ffffff" : "#949ba4"
+                                    }}
+                                >
+                                    {item.label}
+                                </button>
+                            );
+                        })}
+                    </div>
+
+                    {/* Lock / Cooldown Banner */}
+                    {lockActive && lockRecord && (
                         <div
                             style={{
-                                ...BASE_CARD_STYLE,
-                                display: "flex",
-                                justifyContent: "space-between",
-                                alignItems: "center",
-                                gap: "8px",
-                                borderColor:
-                                    snap.banner.kind === "error"
-                                        ? "#f23f43"
-                                        : snap.banner.kind === "success"
-                                          ? "#3ba55c"
-                                          : "#4e5058"
+                                background: "#2b2d31",
+                                border: `1px solid ${locked ? "#da373c" : "#f0b232"}`,
+                                borderRadius: "6px",
+                                padding: "10px",
+                                marginBottom: "10px"
                             }}
                         >
-                            <span style={{ color: "#f2f3f5", fontSize: "12px" }}>{snap.banner.text}</span>
+                            <div style={{ fontSize: "12px", fontWeight: 700, color: "#ffffff", marginBottom: "4px" }}>
+                                {locked
+                                    ? `Timed Lockout Active — ${formatDurationPadded(lockRecord.lockedUntil - now)}`
+                                    : `Cooldown Active — ${formatDurationPadded(lockRecord.lockedUntil - now)}`}
+                            </div>
+                            <div style={{ fontSize: "11px", color: "#b5bac1", lineHeight: 1.4, marginBottom: locked ? "8px" : 0 }}>
+                                {locked
+                                    ? "Outgoing requests and Discord Switch Accounts are locked until the timer ends or you Force Stop."
+                                    : "Returned to your normal session. Outgoing requests stay disabled until the timer ends (you can still Accept/Decline incoming requests)."}
+                            </div>
+                            {locked && (
+                                <button
+                                    type="button"
+                                    onClick={() => handleOpenConfirm("force_stop")}
+                                    style={btnStyle("danger")}
+                                >
+                                    Force Stop
+                                </button>
+                            )}
+                        </div>
+                    )}
+
+                    {/* Go Back Row */}
+                    {hasCustomTokens && !locked && (
+                        <div style={{ display: "flex", gap: "8px", marginBottom: "10px" }}>
                             <button
                                 type="button"
-                                onClick={() => transport.clearBanner()}
-                                style={{ ...makeButtonStyle("secondary"), padding: "3px 8px", fontSize: "11px" }}
+                                onClick={() => void handleGoBack("previous")}
+                                style={{ ...btnStyle("secondary", { flex: 1 }), padding: "9px 6px", fontSize: "12px" }}
                             >
-                                Dismiss
+                                Back (Previous)
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => void handleGoBack("original")}
+                                style={{ ...btnStyle("secondary", { flex: 1 }), padding: "9px 6px", fontSize: "12px" }}
+                            >
+                                Back (Original)
                             </button>
                         </div>
                     )}
 
-                    {/* Mode Tabs */}
-                    <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: "6px", marginBottom: "12px" }}>
-                        <button
-                            type="button"
-                            onClick={() => setTab("solo")}
-                            style={makeButtonStyle(tab === "solo" ? "primary" : "secondary")}
-                        >
-                            1-on-1
-                        </button>
-                        <button
-                            type="button"
-                            onClick={() => {
-                                setTab("online");
-                                void refreshOnlineDirectory();
-                            }}
-                            style={makeButtonStyle(tab === "online" ? "primary" : "secondary")}
-                        >
-                            {onlineLoaded ? `Online (${otherOnlineUsers.length})` : "Online"}
-                        </button>
-                        <button
-                            type="button"
-                            onClick={() => setTab("group")}
-                            style={makeButtonStyle(tab === "group" ? "primary" : "secondary")}
-                        >
-                            {snap.groupState.roomCode ? `Group (${snap.groupState.roomCode})` : "Group"}
-                        </button>
-                        <button
-                            type="button"
-                            onClick={() => setTab("settings")}
-                            style={makeButtonStyle(tab === "settings" ? "primary" : "secondary")}
-                        >
-                            Settings
-                        </button>
-                    </div>
-
-                    {tab === "solo" && (
-                        <>
-                            <div style={BASE_CARD_STYLE}>
-                                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "8px" }}>
-                                    <span style={{ color: "#ffffff", fontSize: "12px", fontWeight: 700, textTransform: "uppercase" }}>
-                                        Target Partner {detected ? "(Auto-detected from DM)" : "(Manual User ID)"}
-                                    </span>
-
-                                    <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                                        {checkingOnline ? (
-                                            <span style={makeBadgeStyle("gray")}>Checking...</span>
-                                        ) : partnerOnline === true ? (
-                                            <span style={makeBadgeStyle("green")}>Online</span>
-                                        ) : partnerOnline === false ? (
-                                            <span style={makeBadgeStyle("red")}>Offline</span>
-                                        ) : null}
-
-                                        <button
-                                            type="button"
-                                            onClick={() => void refreshStatus(targetId)}
-                                            style={{ ...makeButtonStyle("secondary"), padding: "3px 8px", fontSize: "11px" }}
-                                        >
-                                            Check
-                                        </button>
-                                    </div>
-                                </div>
-
-                                <div style={{ display: "flex", gap: "8px", marginBottom: "6px" }}>
+                    {/* Timed Lockout Dropdown */}
+                    {showTimerSection && (
+                        <div style={{ background: "#2b2d31", borderRadius: "6px", padding: "8px 10px", marginBottom: "10px" }}>
+                            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", fontSize: "11px", color: "#b5bac1" }}>
+                                <label htmlFor="dswap-lock-select">Timed Lockout</label>
+                                <select
+                                    id="dswap-lock-select"
+                                    value={lockSelectVal}
+                                    onChange={e => setLockSelectVal(e.target.value)}
+                                    style={{
+                                        background: "#1e1f22",
+                                        color: "#dbdee1",
+                                        border: "1px solid #3f4147",
+                                        borderRadius: "4px",
+                                        padding: "4px 6px",
+                                        fontSize: "11px",
+                                        width: "155px"
+                                    }}
+                                >
+                                    {LOCK_SELECT_OPTIONS.map(opt => (
+                                        <option key={opt.value} value={opt.value}>
+                                            {opt.label}
+                                        </option>
+                                    ))}
+                                </select>
+                            </div>
+                            {lockSelectVal === "custom" && (
+                                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", fontSize: "11px", color: "#b5bac1", marginTop: "8px" }}>
+                                    <label htmlFor="dswap-custom-mins">Minutes (1-1440)</label>
                                     <input
-                                        type="text"
-                                        placeholder="Target Discord User ID"
-                                        value={targetId}
-                                        onChange={e => {
-                                            setTargetId(e.target.value);
-                                            setPartnerOnline(null);
-                                        }}
+                                        id="dswap-custom-mins"
+                                        type="number"
+                                        min={1}
+                                        max={1440}
+                                        value={customMinutes}
+                                        onChange={e => setCustomMinutes(e.target.value)}
+                                        onBlur={() => setCustomMinutes(String(getSelectedLockMinutes()))}
                                         style={{
-                                            flex: 1,
-                                            minWidth: 0,
-                                            boxSizing: "border-box",
-                                            padding: "7px 10px",
-                                            borderRadius: "6px",
-                                            border: "1px solid #4e5058",
                                             background: "#1e1f22",
-                                            color: "#f2f3f5",
-                                            fontSize: "13px"
-                                        }}
-                                    />
-                                    <input
-                                        type="text"
-                                        placeholder="Display Name (optional)"
-                                        value={targetName}
-                                        onChange={e => setTargetName(e.target.value)}
-                                        style={{
-                                            width: "42%",
-                                            boxSizing: "border-box",
-                                            padding: "7px 10px",
-                                            borderRadius: "6px",
-                                            border: "1px solid #4e5058",
-                                            background: "#1e1f22",
-                                            color: "#f2f3f5",
-                                            fontSize: "13px"
+                                            color: "#dbdee1",
+                                            border: "1px solid #3f4147",
+                                            borderRadius: "4px",
+                                            padding: "4px 6px",
+                                            fontSize: "11px",
+                                            width: "90px"
                                         }}
                                     />
                                 </div>
+                            )}
+                        </div>
+                    )}
+
+                    {/* Panel 1: 1-on-1 */}
+                    {activeTab === "one" && (
+                        <div>
+                            <div
+                                style={{
+                                    fontSize: "11px",
+                                    color: "#949ba4",
+                                    background: "#2b2d31",
+                                    padding: "8px 10px",
+                                    borderRadius: "6px",
+                                    marginBottom: "10px",
+                                    wordBreak: "break-word"
+                                }}
+                            >
+                                {targetBoxText}
                             </div>
 
-                            {renderTimerSelector()}
-
                             {snap.outgoingRequest ? (
-                                <div style={{ ...BASE_CARD_STYLE, borderColor: "#5865f2" }}>
-                                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "8px" }}>
-                                        <span style={{ color: "#f2f3f5", fontSize: "13px", fontWeight: 600 }}>
-                                            Waiting for <strong>{snap.outgoingRequest.targetName}</strong> (
-                                            {MODE_COPY[snap.outgoingRequest.mode].noun})...
+                                <div style={{ background: "#2b2d31", border: "1px solid #5865f2", borderRadius: "6px", padding: "10px" }}>
+                                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "8px", fontSize: "12px", color: "#ffffff" }}>
+                                        <span>
+                                            Waiting for <strong>{snap.outgoingRequest.targetName}</strong>...
                                         </span>
-                                        <span style={makeBadgeStyle("blurple")}>
+                                        <span style={{ fontSize: "11px", color: "#949ba4" }}>
                                             {Math.max(0, Math.ceil((snap.outgoingRequest.expiresAt - now) / 1000))}s
                                         </span>
                                     </div>
                                     <button
                                         type="button"
                                         onClick={() => void transport.cancelOutgoingRequest()}
-                                        style={makeButtonStyle("danger")}
+                                        style={btnStyle("danger")}
                                     >
                                         Cancel Request
                                     </button>
                                 </div>
                             ) : (
-                                <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: "8px", marginBottom: "8px" }}>
+                                <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
                                     <button
                                         type="button"
-                                        disabled={busyAction || locked || cooldown}
-                                        onClick={() => void handleSendSolo("swap")}
-                                        style={makeButtonStyle("primary", busyAction || locked || cooldown)}
+                                        disabled={actionDisabled}
+                                        onClick={() => handleOpenConfirm("request", "swap")}
+                                        style={btnStyle("primary", { disabled: actionDisabled })}
                                     >
                                         Request Swap
                                     </button>
-                                    <button
-                                        type="button"
-                                        disabled={busyAction || locked || cooldown}
-                                        onClick={() => void handleSendSolo("request_possess")}
-                                        style={makeButtonStyle("secondary", busyAction || locked || cooldown)}
-                                    >
-                                        Request Possess
-                                    </button>
-                                    <button
-                                        type="button"
-                                        disabled={busyAction || locked || cooldown}
-                                        onClick={() => void handleSendSolo("invite_possess")}
-                                        style={makeButtonStyle("secondary", busyAction || locked || cooldown)}
-                                    >
-                                        Invite Possess
-                                    </button>
+                                    <div style={{ display: "flex", gap: "8px" }}>
+                                        <button
+                                            type="button"
+                                            disabled={actionDisabled}
+                                            onClick={() => handleOpenConfirm("request", "request_possess")}
+                                            style={{
+                                                ...btnStyle("possessReq", { disabled: actionDisabled, flex: 1 }),
+                                                padding: "9px 6px",
+                                                fontSize: "12px"
+                                            }}
+                                        >
+                                            Request Possess
+                                        </button>
+                                        <button
+                                            type="button"
+                                            disabled={actionDisabled}
+                                            onClick={() => handleOpenConfirm("request", "invite_possess")}
+                                            style={{
+                                                ...btnStyle("possessInv", { disabled: actionDisabled, flex: 1 }),
+                                                padding: "9px 6px",
+                                                fontSize: "12px"
+                                            }}
+                                        >
+                                            Invite Possess
+                                        </button>
+                                    </div>
                                 </div>
                             )}
-                        </>
+                        </div>
                     )}
 
-                    {tab === "online" && (
-                        <div style={BASE_CARD_STYLE}>
-                            <div style={{ display: "flex", gap: "8px", marginBottom: "10px" }}>
+                    {/* Panel 2: Online Users */}
+                    {activeTab === "online" && (
+                        <div>
+                            <div style={{ display: "flex", gap: "6px", marginBottom: "8px" }}>
                                 <input
                                     type="text"
                                     placeholder="Search name or User ID..."
-                                    value={onlineSearch}
-                                    onChange={e => setOnlineSearch(e.target.value)}
-                                    style={{
-                                        flex: 1,
-                                        padding: "7px 10px",
-                                        borderRadius: "6px",
-                                        border: "1px solid #4e5058",
-                                        background: "#1e1f22",
-                                        color: "#f2f3f5",
-                                        fontSize: "12px"
-                                    }}
+                                    value={onlineFilter}
+                                    onChange={e => setOnlineFilter(e.target.value)}
+                                    style={{ ...INPUT_STYLE, flex: 1, padding: "6px 8px" }}
                                 />
                                 <button
                                     type="button"
-                                    onClick={() => void refreshOnlineDirectory()}
-                                    style={makeButtonStyle("secondary")}
+                                    title="Refresh Online Users"
+                                    disabled={refreshingOnline}
+                                    onClick={() => void loadOnlineUsers(false)}
+                                    style={btnStyle("secondary", { compact: true, disabled: refreshingOnline })}
                                 >
-                                    Refresh
+                                    ↻
                                 </button>
                             </div>
 
-                            {onlineError ? (
-                                <div style={{ color: "#f23f43", fontSize: "12px", padding: "8px 0" }}>{onlineError}</div>
-                            ) : filteredOnlineUsers.length === 0 ? (
-                                <div style={{ color: "#b5bac1", fontSize: "12px", textAlign: "center", padding: "16px 8px" }}>
-                                    {otherOnlineUsers.length === 0
-                                        ? "No other users are currently online on this Worker."
-                                        : "No online users match your search."}
-                                </div>
-                            ) : (
-                                <div style={{ display: "flex", flexDirection: "column", gap: "6px", maxHeight: "240px", overflowY: "auto" }}>
-                                    {filteredOnlineUsers.map(u => {
+                            <div
+                                style={{
+                                    background: "#2b2d31",
+                                    borderRadius: "6px",
+                                    padding: "6px",
+                                    maxHeight: "205px",
+                                    overflowY: "auto",
+                                    display: "flex",
+                                    flexDirection: "column",
+                                    gap: "6px"
+                                }}
+                            >
+                                {onlineError ? (
+                                    <div style={{ fontSize: "11px", color: "#ff7b7f", textAlign: "center", padding: "16px 8px" }}>
+                                        {onlineError}
+                                    </div>
+                                ) : !onlineLoaded ? (
+                                    <div style={{ fontSize: "11px", color: "#949ba4", textAlign: "center", padding: "16px 8px" }}>
+                                        Loading online users...
+                                    </div>
+                                ) : filteredOnlineUsers.length === 0 ? (
+                                    <div style={{ fontSize: "11px", color: "#949ba4", textAlign: "center", padding: "16px 8px" }}>
+                                        {otherOnlineUsers.length === 0
+                                            ? "No other users are online right now."
+                                            : "No online users match your search."}
+                                    </div>
+                                ) : (
+                                    filteredOnlineUsers.map(u => {
                                         const isOpening = openingDmUserId === u.userId;
                                         return (
                                             <div
@@ -975,457 +1230,508 @@ export function SwapDashboardModal({
                                                     justifyContent: "space-between",
                                                     gap: "8px",
                                                     background: "#1e1f22",
-                                                    padding: "8px 10px",
-                                                    borderRadius: "6px"
+                                                    border: "1px solid #3f4147",
+                                                    borderRadius: "6px",
+                                                    padding: "7px 8px"
                                                 }}
                                             >
                                                 <div style={{ minWidth: 0, flex: 1 }}>
-                                                    <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                                                    <div style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "12px", fontWeight: 600, color: "#ffffff" }}>
                                                         <span
                                                             style={{
-                                                                width: "8px",
-                                                                height: "8px",
+                                                                width: "7px",
+                                                                height: "7px",
                                                                 borderRadius: "50%",
                                                                 background: "#23a55a",
                                                                 flexShrink: 0
                                                             }}
                                                         />
-                                                        <span
-                                                            style={{
-                                                                color: "#f2f3f5",
-                                                                fontSize: "13px",
-                                                                fontWeight: 600,
-                                                                overflow: "hidden",
-                                                                textOverflow: "ellipsis",
-                                                                whiteSpace: "nowrap"
-                                                            }}
-                                                        >
+                                                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                                                             {u.name || "Discord User"}
                                                         </span>
                                                     </div>
-                                                    <div style={{ color: "#b5bac1", fontSize: "11px", marginTop: "2px" }}>
+                                                    <div style={{ fontSize: "10px", color: "#949ba4", marginTop: "2px" }}>
                                                         {u.userId}
                                                     </div>
                                                 </div>
-
                                                 <button
                                                     type="button"
                                                     disabled={Boolean(openingDmUserId)}
-                                                    onClick={() => void handleOpenDmFromOnline(u)}
-                                                    style={{
-                                                        ...makeButtonStyle("primary", Boolean(openingDmUserId)),
-                                                        padding: "6px 10px",
-                                                        fontSize: "12px"
-                                                    }}
+                                                    onClick={() => void handleOpenDmWithUser(u)}
+                                                    style={btnStyle("primary", { compact: true, disabled: Boolean(openingDmUserId) })}
                                                 >
                                                     {isOpening ? "Opening..." : "Open DM"}
                                                 </button>
                                             </div>
                                         );
-                                    })}
-                                </div>
-                            )}
+                                    })
+                                )}
+                            </div>
+
+                            <div style={{ fontSize: "11px", color: "#949ba4", lineHeight: 1.4, marginTop: "6px" }}>
+                                {myUserId && snap.inboxConnected
+                                    ? `You are visible online as ${myName || myUserId}.`
+                                    : myUserId
+                                      ? "Inbox disconnected. Check connection or Worker URL."
+                                      : "Open a logged-in Discord session to appear in the online list."}
+                            </div>
                         </div>
                     )}
 
-                    {tab === "group" &&
-                        (snap.groupState.roomCode ? (
-                            <>
-                                <div style={BASE_CARD_STYLE}>
-                                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "10px" }}>
-                                        <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                                            <span style={{ color: "#ffffff", fontSize: "15px", fontWeight: 700 }}>
-                                                Room: {snap.groupState.roomCode}
-                                            </span>
-                                            <button
-                                                type="button"
-                                                onClick={() => {
-                                                    void navigator.clipboard?.writeText(snap.groupState.roomCode || "");
-                                                    showToast("Room code copied!", "success");
-                                                }}
-                                                style={{ ...makeButtonStyle("secondary"), padding: "3px 8px", fontSize: "11px" }}
-                                            >
-                                                Copy Code
-                                            </button>
-                                        </div>
-                                        <button
-                                            type="button"
-                                            onClick={() => transport.leaveGroupRoom(true)}
-                                            style={{ ...makeButtonStyle("danger"), padding: "5px 10px", fontSize: "12px" }}
-                                        >
-                                            Leave Room
-                                        </button>
-                                    </div>
-
-                                    <div style={{ color: "#b5bac1", fontSize: "12px", marginBottom: "8px" }}>
-                                        Members ({snap.groupState.members.length}) — Need at least 2 to shuffle
-                                    </div>
-
-                                    <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
-                                        {snap.groupState.members.map(m => (
-                                            <div
-                                                key={m.userId}
-                                                style={{
-                                                    display: "flex",
-                                                    justifyContent: "space-between",
-                                                    alignItems: "center",
-                                                    background: "#1e1f22",
-                                                    padding: "7px 10px",
-                                                    borderRadius: "6px"
-                                                }}
-                                            >
-                                                <span style={{ color: "#f2f3f5", fontSize: "13px", fontWeight: 600 }}>
-                                                    {m.name}
-                                                </span>
-                                                <div style={{ display: "flex", gap: "4px" }}>
-                                                    {m.isHost && <span style={makeBadgeStyle("blurple")}>HOST</span>}
-                                                    {m.userId === identity.userId && <span style={makeBadgeStyle("green")}>YOU</span>}
-                                                </div>
-                                            </div>
-                                        ))}
-                                    </div>
-                                </div>
-
-                                {snap.groupState.isHost ? (
-                                    <>
-                                        {renderTimerSelector()}
-                                        <button
-                                            type="button"
-                                            disabled={busyAction || snap.groupState.members.length < 2}
-                                            onClick={() => void handleStartGroup()}
-                                            style={{
-                                                ...makeButtonStyle("success", busyAction || snap.groupState.members.length < 2),
-                                                width: "100%",
-                                                marginBottom: "8px"
-                                            }}
-                                        >
-                                            Start Random Swap ({snap.groupState.members.length} members)
-                                        </button>
-                                    </>
-                                ) : (
-                                    <div style={{ ...BASE_CARD_STYLE, color: "#b5bac1", fontSize: "13px", textAlign: "center" }}>
-                                        Waiting for the room host to start the random swap...
-                                    </div>
-                                )}
-                            </>
-                        ) : (
-                            <div style={BASE_CARD_STYLE}>
-                                <div style={{ color: "#ffffff", fontSize: "13px", fontWeight: 700, marginBottom: "10px" }}>
-                                    Create or Join a Random Group Swap Room
-                                </div>
-
+                    {/* Panel 3: Group Swap */}
+                    {activeTab === "group" &&
+                        (!snap.groupState.connected ? (
+                            <div>
                                 <button
                                     type="button"
-                                    disabled={busyAction || locked || cooldown}
+                                    disabled={lockActive || !myUserId || busyAction}
                                     onClick={() => void handleCreateRoom()}
-                                    style={{
-                                        ...makeButtonStyle("primary", busyAction || locked || cooldown),
-                                        width: "100%",
-                                        marginBottom: "12px"
-                                    }}
+                                    style={btnStyle("primary", { disabled: lockActive || !myUserId || busyAction })}
                                 >
-                                    Create New Room (Host)
+                                    Create Group Room
                                 </button>
-
-                                <div style={{ display: "flex", gap: "8px" }}>
+                                <div style={{ display: "flex", gap: "6px", marginTop: "8px" }}>
                                     <input
                                         type="text"
-                                        maxLength={10}
-                                        placeholder="Enter Room Code (e.g. K7M9XP)"
-                                        value={joinCodeInput}
-                                        onChange={e => setJoinCodeInput(e.target.value.toUpperCase())}
-                                        style={{
-                                            flex: 1,
-                                            padding: "7px 10px",
-                                            borderRadius: "6px",
-                                            border: "1px solid #4e5058",
-                                            background: "#1e1f22",
-                                            color: "#f2f3f5",
-                                            fontSize: "13px",
-                                            textTransform: "uppercase"
-                                        }}
+                                        maxLength={24}
+                                        placeholder="Room code (e.g. A7K9M2)"
+                                        value={groupCodeInput}
+                                        onChange={e => setGroupCodeInput(e.target.value.toUpperCase())}
+                                        style={{ ...INPUT_STYLE, flex: 1, padding: "8px", fontSize: "12px", textTransform: "uppercase" }}
                                     />
                                     <button
                                         type="button"
-                                        disabled={busyAction || locked || cooldown || joinCodeInput.trim().length < 3}
+                                        disabled={lockActive || !myUserId || busyAction}
                                         onClick={() => void handleJoinRoom()}
-                                        style={makeButtonStyle(
-                                            "secondary",
-                                            busyAction || locked || cooldown || joinCodeInput.trim().length < 3
-                                        )}
+                                        style={btnStyle("secondary", { compact: true, disabled: lockActive || !myUserId || busyAction })}
                                     >
-                                        Join Room
+                                        Join
+                                    </button>
+                                </div>
+                                <div style={{ fontSize: "11px", color: "#949ba4", lineHeight: 1.4, marginTop: "6px" }}>
+                                    Joining a room lets the host randomly swap Discord sessions among all members in the room.
+                                </div>
+                            </div>
+                        ) : (
+                            <div>
+                                <div
+                                    style={{
+                                        display: "flex",
+                                        alignItems: "center",
+                                        justifyContent: "space-between",
+                                        background: "#2b2d31",
+                                        borderRadius: "6px",
+                                        padding: "8px 10px",
+                                        marginBottom: "8px",
+                                        fontSize: "12px"
+                                    }}
+                                >
+                                    <div>
+                                        Room: <span style={{ fontWeight: 700, color: "#ffffff", letterSpacing: "0.8px" }}>{snap.groupState.roomCode}</span>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        onClick={async () => {
+                                            try {
+                                                await navigator.clipboard?.writeText(snap.groupState.roomCode || "");
+                                                showLocalStatus(`Copied room code ${snap.groupState.roomCode}.`, "success");
+                                            } catch {
+                                                showLocalStatus(`Room code: ${snap.groupState.roomCode}`, "info");
+                                            }
+                                        }}
+                                        style={btnStyle("secondary", { compact: true })}
+                                    >
+                                        Copy
+                                    </button>
+                                </div>
+
+                                <div
+                                    style={{
+                                        background: "#2b2d31",
+                                        borderRadius: "6px",
+                                        padding: "8px 10px",
+                                        marginBottom: "10px",
+                                        maxHeight: "120px",
+                                        overflowY: "auto"
+                                    }}
+                                >
+                                    <div style={{ fontSize: "11px", color: "#949ba4", fontWeight: 600, marginBottom: "6px" }}>
+                                        Members ({snap.groupState.members.length})
+                                    </div>
+                                    {snap.groupState.members.map(m => {
+                                        const tags: string[] = [];
+                                        if (m.isHost) tags.push("Host");
+                                        if (myUserId && String(m.userId) === String(myUserId)) tags.push("You");
+                                        return (
+                                            <div
+                                                key={m.userId}
+                                                style={{
+                                                    fontSize: "12px",
+                                                    color: "#dbdee1",
+                                                    padding: "2px 0",
+                                                    display: "flex",
+                                                    alignItems: "center",
+                                                    justifyContent: "space-between",
+                                                    gap: "6px"
+                                                }}
+                                            >
+                                                <span>{m.name || "Discord User"}</span>
+                                                <span style={{ fontSize: "10px", color: "#949ba4" }}>{tags.join(" • ")}</span>
+                                            </div>
+                                        );
+                                    })}
+                                </div>
+
+                                <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+                                    {snap.groupState.isHost ? (
+                                        <button
+                                            type="button"
+                                            disabled={lockActive || busyAction || snap.groupState.members.length < 2}
+                                            onClick={() => handleOpenConfirm("group_start")}
+                                            style={btnStyle("primary", { disabled: lockActive || busyAction || snap.groupState.members.length < 2 })}
+                                        >
+                                            Start Random Swap
+                                        </button>
+                                    ) : (
+                                        <div style={{ fontSize: "11px", color: "#949ba4", lineHeight: 1.4 }}>
+                                            Waiting for host to start random swap...
+                                        </div>
+                                    )}
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            transport.leaveGroupRoom(true);
+                                            showLocalStatus("Left the group room.", "info");
+                                        }}
+                                        style={btnStyle("secondary")}
+                                    >
+                                        Leave Room
                                     </button>
                                 </div>
                             </div>
                         ))}
 
-                    {tab === "settings" && (
-                        <>
-                            <div style={BASE_CARD_STYLE}>
-                                <div style={{ color: "#ffffff", fontSize: "12px", fontWeight: 700, textTransform: "uppercase", marginBottom: "8px" }}>
-                                    Worker URL (wss:// or https://)
-                                </div>
-                                <input
-                                    type="text"
-                                    value={workerInput}
-                                    onChange={e => setWorkerInput(e.target.value)}
-                                    placeholder={DEFAULT_WORKER_URL}
-                                    style={{
-                                        width: "100%",
-                                        display: "block",
-                                        boxSizing: "border-box",
-                                        padding: "8px 10px",
-                                        borderRadius: "6px",
-                                        border: "1px solid #4e5058",
-                                        background: "#1e1f22",
-                                        color: "#f2f3f5",
-                                        fontSize: "12px",
-                                        marginBottom: "8px"
-                                    }}
-                                />
-                                <div style={{ display: "flex", gap: "8px" }}>
-                                    <button type="button" onClick={handleSaveWorkerUrl} style={makeButtonStyle("primary")}>
-                                        Save URL
-                                    </button>
-                                    <button type="button" onClick={handleResetWorkerUrl} style={makeButtonStyle("secondary")}>
-                                        Reset Default
-                                    </button>
-                                </div>
-                            </div>
+                    {/* Status Msg matching extension #statusMsg */}
+                    {statusState && (
+                        <div
+                            style={{
+                                marginTop: "10px",
+                                fontSize: "11px",
+                                padding: "8px",
+                                borderRadius: "6px",
+                                background: "#2b2d31",
+                                lineHeight: 1.4,
+                                color:
+                                    statusState.variant === "success"
+                                        ? "#57f287"
+                                        : statusState.variant === "error"
+                                          ? "#ff7b7f"
+                                          : "#dbdee1"
+                            }}
+                        >
+                            {statusState.text}
+                        </div>
+                    )}
 
-                            <div style={BASE_CARD_STYLE}>
-                                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "8px" }}>
-                                    <span style={{ color: "#ffffff", fontSize: "12px", fontWeight: 700, textTransform: "uppercase" }}>
-                                        Multi-Device Sync
-                                    </span>
-                                    <span
-                                        style={{
-                                            fontSize: "11px",
-                                            fontWeight: 700,
-                                            padding: "2px 8px",
-                                            borderRadius: "999px",
-                                            background: snap.syncState.paired
-                                                ? snap.syncState.connected
-                                                    ? "rgba(35, 165, 90, 0.18)"
-                                                    : "rgba(240, 178, 50, 0.18)"
-                                                : "#4e5058",
-                                            color: snap.syncState.paired
-                                                ? snap.syncState.connected
-                                                    ? "#23a55a"
-                                                    : "#f0b232"
-                                                : "#f2f3f5"
-                                        }}
+                    {/* Settings Modal Overlay matching extension #settingsModal */}
+                    {settingsOpen && (
+                        <div
+                            style={{
+                                position: "absolute",
+                                inset: 0,
+                                background: "rgba(0, 0, 0, 0.72)",
+                                display: "flex",
+                                justifyContent: "center",
+                                overflowY: "auto",
+                                padding: "10px",
+                                zIndex: 100,
+                                borderRadius: "8px"
+                            }}
+                        >
+                            <div
+                                style={{
+                                    width: "100%",
+                                    margin: "auto",
+                                    background: "#2b2d31",
+                                    border: "1px solid #3f4147",
+                                    borderRadius: "8px",
+                                    padding: "12px"
+                                }}
+                            >
+                                <div style={{ fontSize: "13px", fontWeight: 700, color: "#ffffff", marginBottom: "8px" }}>
+                                    Settings
+                                </div>
+
+                                {/* Worker URL */}
+                                <div style={{ marginBottom: "10px" }}>
+                                    <label
+                                        htmlFor="dswap-worker-url"
+                                        style={{ display: "block", fontSize: "11px", color: "#b5bac1", fontWeight: 600, marginBottom: "5px" }}
                                     >
-                                        {snap.syncState.paired
-                                            ? snap.syncState.connected
-                                                ? `Synced (${snap.syncState.deviceCount})`
-                                                : "Reconnecting..."
-                                            : "Not Linked"}
-                                    </span>
-                                </div>
-
-                                <div style={{ color: "#b5bac1", fontSize: "12px", marginBottom: "10px", lineHeight: 1.45 }}>
-                                    Link your Browser, Vencord Desktop, or Mobile clients with a unique Sync Code. Each device preserves its own original login token while mirroring active swaps and returns.
-                                </div>
-
-                                {!snap.syncState.paired ? (
-                                    <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
-                                        <button
-                                            type="button"
-                                            disabled={syncBusy}
-                                            onClick={() => void handleCreateSyncCode()}
-                                            style={makeButtonStyle("primary", syncBusy)}
-                                        >
-                                            {syncBusy ? "Working..." : "Generate Sync Code"}
-                                        </button>
-                                        <div style={{ display: "flex", gap: "8px" }}>
-                                            <input
-                                                type="text"
-                                                value={syncJoinInput}
-                                                onChange={e => setSyncJoinInput(e.target.value)}
-                                                placeholder="Enter Sync Code (e.g. K7M9-X4P2-Q8WN)"
-                                                style={{
-                                                    flex: 1,
-                                                    minWidth: 0,
-                                                    boxSizing: "border-box",
-                                                    background: "#1e1f22",
-                                                    color: "#f2f3f5",
-                                                    border: "1px solid #3a3c41",
-                                                    borderRadius: "6px",
-                                                    padding: "8px 10px",
-                                                    fontSize: "13px",
-                                                    fontFamily: "monospace",
-                                                    textTransform: "uppercase"
-                                                }}
-                                            />
-                                            <button
-                                                type="button"
-                                                disabled={syncBusy || !syncJoinInput.trim()}
-                                                onClick={() => void handleJoinSyncCode()}
-                                                style={makeButtonStyle("secondary", syncBusy || !syncJoinInput.trim())}
-                                            >
-                                                Join
-                                            </button>
-                                        </div>
-                                    </div>
-                                ) : (
-                                    <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
-                                        <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                                            <div
-                                                style={{
-                                                    flex: 1,
-                                                    background: "#1e1f22",
-                                                    color: "#ffffff",
-                                                    border: "1px solid #3a3c41",
-                                                    borderRadius: "6px",
-                                                    padding: "8px 10px",
-                                                    fontSize: "14px",
-                                                    fontWeight: 700,
-                                                    fontFamily: "monospace",
-                                                    letterSpacing: "1px"
-                                                }}
-                                            >
-                                                {snap.syncState.code}
-                                            </div>
-                                            <button type="button" onClick={() => void handleCopySyncCode()} style={makeButtonStyle("secondary")}>
-                                                Copy
-                                            </button>
-                                        </div>
-
-                                        {snap.syncState.devices.length > 0 && (
-                                            <div style={{ color: "#b5bac1", fontSize: "11px" }}>
-                                                Connected devices: {snap.syncState.devices.map(d => d.label).join(", ")}
-                                            </div>
-                                        )}
-                                        <div style={{ color: "#f0b232", fontSize: "11px" }}>
-                                            Tip: Avoid active simultaneous swaps across Desktop Browser &amp; Mobile, as Discord may force-logout cross-platform tokens.
-                                        </div>
-
-                                        <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
-                                            <button
-                                                type="button"
-                                                disabled={syncBusy}
-                                                onClick={() => void handleDisconnectSync(false)}
-                                                style={makeButtonStyle("secondary", syncBusy)}
-                                            >
-                                                Disconnect
-                                            </button>
-                                            <button
-                                                type="button"
-                                                disabled={syncBusy}
-                                                onClick={() => void handleDisconnectSync(true)}
-                                                style={makeButtonStyle("danger", syncBusy)}
-                                            >
-                                                Revoke Code
-                                            </button>
-                                        </div>
-                                    </div>
-                                )}
-                            </div>
-
-                            <div style={BASE_CARD_STYLE}>
-                                <div style={{ color: "#ffffff", fontSize: "12px", fontWeight: 700, textTransform: "uppercase", marginBottom: "10px" }}>
-                                    Incoming Requests
-                                </div>
-
-                                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px", marginBottom: "10px" }}>
-                                    <div>
-                                        <div style={{ color: "#f2f3f5", fontSize: "13px", fontWeight: 600 }}>
-                                            Auto-Accept Requests
-                                        </div>
-                                        <div style={{ color: "#b5bac1", fontSize: "11px" }}>
-                                            Automatically accept Swap/Possess requests without confirmation.
-                                        </div>
-                                    </div>
+                                        Worker URL (wss:// or https://)
+                                    </label>
                                     <input
-                                        type="checkbox"
-                                        checked={policy.autoAccept}
-                                        onChange={e => {
-                                            if (e.target.checked) {
-                                                setConfirmAutoAccept(true);
-                                            } else {
-                                                void setIncomingPolicy({ autoAccept: false }).then(() => {
-                                                    transport.emitChange();
-                                                    showToast("Auto-Accept disabled.", "message");
-                                                });
+                                        id="dswap-worker-url"
+                                        type="text"
+                                        value={workerInput}
+                                        onChange={e => setWorkerInput(e.target.value)}
+                                        onKeyDown={e => {
+                                            if (e.key === "Enter") {
+                                                e.preventDefault();
+                                                handleSaveWorkerUrl(false);
                                             }
                                         }}
-                                        style={{ width: "18px", height: "18px", cursor: "pointer" }}
+                                        placeholder={DEFAULT_WORKER_URL}
+                                        spellCheck={false}
+                                        autoComplete="off"
+                                        style={{ ...INPUT_STYLE, width: "100%" }}
                                     />
+                                    <div style={{ fontSize: "10px", color: "#949ba4", marginTop: "4px", lineHeight: 1.35, wordBreak: "break-all" }}>
+                                        Accepts wss:// or https://. Default: {DEFAULT_WORKER_URL}
+                                    </div>
+                                    {settingsError && (
+                                        <div style={{ fontSize: "11px", color: "#ff7b7f", marginTop: "6px", lineHeight: 1.35 }}>
+                                            {settingsError}
+                                        </div>
+                                    )}
                                 </div>
 
-                                {confirmAutoAccept && (
-                                    <div
-                                        style={{
-                                            ...BASE_CARD_STYLE,
-                                            background: "rgba(218, 55, 60, 0.14)",
-                                            borderColor: "#da373c",
-                                            marginBottom: "10px"
-                                        }}
-                                    >
-                                        <div style={{ color: "#ffffff", fontSize: "13px", fontWeight: 700, marginBottom: "4px" }}>
-                                            Confirm Enable Auto-Accept?
-                                        </div>
-                                        <div style={{ color: "#f2f3f5", fontSize: "12px", marginBottom: "10px", lineHeight: 1.4 }}>
-                                            Anyone who sends a Swap or Possess request while Discord is open will be accepted automatically without prompting. Only enable this with people you trust.
-                                        </div>
-                                        <div style={{ display: "flex", gap: "8px", justifyContent: "flex-end" }}>
-                                            <button
-                                                type="button"
-                                                onClick={() => setConfirmAutoAccept(false)}
-                                                style={makeButtonStyle("secondary")}
-                                            >
-                                                Cancel
-                                            </button>
-                                            <button
-                                                type="button"
-                                                onClick={() => {
-                                                    setConfirmAutoAccept(false);
-                                                    void setIncomingPolicy({ autoAccept: true, autoReject: false }).then(() => {
-                                                        transport.emitChange();
-                                                        showToast("Auto-Accept enabled.", "message");
-                                                    });
-                                                }}
-                                                style={makeButtonStyle("danger")}
-                                            >
-                                                Enable Auto-Accept
-                                            </button>
-                                        </div>
-                                    </div>
-                                )}
+                                <div style={{ borderTop: "1px solid #3f4147", margin: "10px 0" }} />
 
-                                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px" }}>
-                                    <div>
-                                        <div style={{ color: "#f2f3f5", fontSize: "13px", fontWeight: 600 }}>
-                                            Auto-Reject Requests
-                                        </div>
-                                        <div style={{ color: "#b5bac1", fontSize: "11px" }}>
-                                            Automatically decline all incoming requests immediately.
-                                        </div>
+                                {/* Multi-Device Sync */}
+                                <div style={{ marginBottom: "10px" }}>
+                                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "6px" }}>
+                                        <div style={{ fontSize: "11px", color: "#b5bac1", fontWeight: 600 }}>Multi-Device Sync</div>
+                                        <span style={badgeStyle(snap.syncState.paired && snap.syncState.connected)}>
+                                            {snap.syncState.paired
+                                                ? snap.syncState.connected
+                                                    ? `Synced (${snap.syncState.deviceCount || 1})`
+                                                    : "Reconnecting..."
+                                                : "Not Linked"}
+                                        </span>
                                     </div>
-                                    <input
-                                        type="checkbox"
-                                        checked={policy.autoReject}
-                                        onChange={e => {
-                                            setConfirmAutoAccept(false);
-                                            const nextReject = e.target.checked;
-                                            void setIncomingPolicy({
-                                                autoReject: nextReject,
-                                                autoAccept: nextReject ? false : policy.autoAccept
-                                            }).then(() => {
-                                                transport.emitChange();
-                                                showToast(
-                                                    nextReject ? "Auto-Reject enabled." : "Auto-Reject disabled.",
-                                                    "message"
-                                                );
-                                            });
-                                        }}
-                                        style={{ width: "18px", height: "18px", cursor: "pointer" }}
-                                    />
+
+                                    {!snap.syncState.paired ? (
+                                        <div>
+                                            <div style={{ display: "flex", gap: "6px", marginBottom: "6px" }}>
+                                                <button
+                                                    type="button"
+                                                    disabled={syncBusy}
+                                                    onClick={() => void handleGenerateSyncCode()}
+                                                    style={{ ...btnStyle("primary", { disabled: syncBusy }), padding: "7px", fontSize: "11px" }}
+                                                >
+                                                    Generate Sync Code
+                                                </button>
+                                            </div>
+                                            <div style={{ display: "flex", gap: "6px" }}>
+                                                <input
+                                                    type="text"
+                                                    maxLength={24}
+                                                    placeholder="Enter code (e.g. K7M9-X4P2-Q8WN)"
+                                                    value={syncJoinInput}
+                                                    onChange={e => setSyncJoinInput(e.target.value.toUpperCase())}
+                                                    onKeyDown={e => {
+                                                        if (e.key === "Enter") {
+                                                            e.preventDefault();
+                                                            void handleJoinSyncCode();
+                                                        }
+                                                    }}
+                                                    style={{ ...INPUT_STYLE, flex: 1, padding: "6px 8px", textTransform: "uppercase" }}
+                                                />
+                                                <button
+                                                    type="button"
+                                                    disabled={syncBusy}
+                                                    onClick={() => void handleJoinSyncCode()}
+                                                    style={btnStyle("secondary", { compact: true, disabled: syncBusy })}
+                                                >
+                                                    Join
+                                                </button>
+                                            </div>
+                                        </div>
+                                    ) : (
+                                        <div>
+                                            <div
+                                                style={{
+                                                    display: "flex",
+                                                    alignItems: "center",
+                                                    justifyContent: "space-between",
+                                                    marginBottom: "6px",
+                                                    padding: "6px 8px",
+                                                    background: "#1e1f22",
+                                                    borderRadius: "4px",
+                                                    border: "1px solid #3f4147"
+                                                }}
+                                            >
+                                                <span style={{ fontSize: "11px", fontWeight: 700, color: "#ffffff", letterSpacing: "0.8px" }}>
+                                                    {snap.syncState.code}
+                                                </span>
+                                                <button
+                                                    type="button"
+                                                    onClick={handleCopySyncCode}
+                                                    style={btnStyle("secondary", { compact: true })}
+                                                >
+                                                    Copy
+                                                </button>
+                                            </div>
+                                            <div style={{ fontSize: "10px", color: "#949ba4", lineHeight: 1.35, marginBottom: "4px" }}>
+                                                {snap.syncState.connected
+                                                    ? snap.syncState.devices.length > 0
+                                                        ? `Connected devices: ${snap.syncState.devices.map(d => d.deviceLabel || d.deviceId).join(", ")}`
+                                                        : "Connected to Multi-Device Sync room."
+                                                    : "Waiting for Sync room connection..."}
+                                            </div>
+                                            <div style={{ fontSize: "10px", color: "#f0b232", lineHeight: 1.35, marginBottom: "6px" }}>
+                                                Tip: Avoid active simultaneous swaps across Desktop Browser &amp; Mobile, as Discord may force-logout cross-platform tokens.
+                                            </div>
+                                            <div style={{ display: "flex", gap: "6px" }}>
+                                                <button
+                                                    type="button"
+                                                    disabled={syncBusy}
+                                                    onClick={() => void handleDisconnectSync(false)}
+                                                    style={{ ...btnStyle("secondary", { disabled: syncBusy, flex: 1 }), padding: "6px", fontSize: "11px" }}
+                                                >
+                                                    Disconnect
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    disabled={syncBusy}
+                                                    onClick={() => void handleDisconnectSync(true)}
+                                                    style={{ ...btnStyle("danger", { disabled: syncBusy, flex: 1 }), padding: "6px", fontSize: "11px" }}
+                                                >
+                                                    Revoke
+                                                </button>
+                                            </div>
+                                        </div>
+                                    )}
+                                </div>
+
+                                <div style={{ borderTop: "1px solid #3f4147", margin: "10px 0" }} />
+
+                                {/* Incoming Requests */}
+                                <div style={{ marginBottom: "10px" }}>
+                                    <div style={{ fontSize: "11px", color: "#b5bac1", fontWeight: 600, marginBottom: "5px" }}>
+                                        Incoming Requests
+                                    </div>
+                                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px", padding: "4px 0" }}>
+                                        <div style={{ flex: 1 }}>
+                                            <div style={{ fontSize: "12px", fontWeight: 600, color: "#ffffff", marginBottom: "2px" }}>
+                                                Auto-Accept Requests
+                                            </div>
+                                            <div style={{ fontSize: "10px", color: "#949ba4", lineHeight: 1.35 }}>
+                                                Automatically accept Swap/Possess requests without confirmation.
+                                            </div>
+                                        </div>
+                                        {renderPillSwitch(policy.autoAccept, next => {
+                                            if (next) {
+                                                handleOpenConfirm("enable_auto_accept");
+                                            } else {
+                                                void applyAutoPolicy({ autoAccept: false });
+                                            }
+                                        })}
+                                    </div>
+                                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px", padding: "4px 0" }}>
+                                        <div style={{ flex: 1 }}>
+                                            <div style={{ fontSize: "12px", fontWeight: 600, color: "#ffffff", marginBottom: "2px" }}>
+                                                Auto-Reject Requests
+                                            </div>
+                                            <div style={{ fontSize: "10px", color: "#949ba4", lineHeight: 1.35 }}>
+                                                Automatically decline all incoming requests immediately.
+                                            </div>
+                                        </div>
+                                        {renderPillSwitch(
+                                            policy.autoReject,
+                                            next => {
+                                                void applyAutoPolicy({
+                                                    autoReject: next,
+                                                    autoAccept: next ? false : policy.autoAccept
+                                                });
+                                            },
+                                            { warn: true }
+                                        )}
+                                    </div>
+                                </div>
+
+                                {/* Footer */}
+                                <div style={{ display: "flex", gap: "8px" }}>
+                                    <button
+                                        type="button"
+                                        title="Reset to default Worker URL"
+                                        disabled={settingsBusy}
+                                        onClick={() => handleSaveWorkerUrl(true)}
+                                        style={btnStyle("secondary", { compact: true, disabled: settingsBusy })}
+                                    >
+                                        Reset
+                                    </button>
+                                    <button
+                                        type="button"
+                                        disabled={settingsBusy}
+                                        onClick={() => setSettingsOpen(false)}
+                                        style={{ ...btnStyle("secondary", { disabled: settingsBusy, flex: 1 }), padding: "8px", fontSize: "12px" }}
+                                    >
+                                        Close
+                                    </button>
+                                    <button
+                                        type="button"
+                                        disabled={settingsBusy}
+                                        onClick={() => handleSaveWorkerUrl(false)}
+                                        style={{ ...btnStyle("primary", { disabled: settingsBusy, flex: 1 }), padding: "8px", fontSize: "12px" }}
+                                    >
+                                        Save URL
+                                    </button>
                                 </div>
                             </div>
-                        </>
+                        </div>
+                    )}
+
+                    {/* Confirm Modal Overlay matching extension #confirmModal */}
+                    {confirmOpen && (
+                        <div
+                            style={{
+                                position: "absolute",
+                                inset: 0,
+                                background: "rgba(0, 0, 0, 0.72)",
+                                display: "flex",
+                                justifyContent: "center",
+                                overflowY: "auto",
+                                padding: "10px",
+                                zIndex: 200,
+                                borderRadius: "8px"
+                            }}
+                        >
+                            <div
+                                style={{
+                                    width: "100%",
+                                    margin: "auto",
+                                    background: "#2b2d31",
+                                    border: "1px solid #3f4147",
+                                    borderRadius: "8px",
+                                    padding: "12px"
+                                }}
+                            >
+                                <div style={{ fontSize: "13px", fontWeight: 700, color: "#ffffff", marginBottom: "6px" }}>
+                                    {confirmModalMeta.title}
+                                </div>
+                                <div style={{ fontSize: "12px", color: "#b5bac1", marginBottom: "12px", lineHeight: 1.4 }}>
+                                    {confirmModalMeta.desc}
+                                </div>
+                                <div style={{ display: "flex", gap: "8px" }}>
+                                    <button
+                                        type="button"
+                                        onClick={() => setConfirmOpen(false)}
+                                        style={{ ...btnStyle("secondary", { flex: 1 }), padding: "8px", fontSize: "12px" }}
+                                    >
+                                        Cancel
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={() => void handleConfirmAction()}
+                                        style={{ ...btnStyle(confirmModalMeta.btnVariant, { flex: 1 }), padding: "8px", fontSize: "12px" }}
+                                    >
+                                        {confirmModalMeta.btnText}
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
                     )}
                 </div>
             </ModalContent>

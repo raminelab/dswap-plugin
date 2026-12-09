@@ -2,89 +2,254 @@ import Page from "@valenced/components/Page";
 import { AlertActionCreators } from "@valenced/discord/actions";
 import { Design } from "@valenced/discord/design";
 import { Clipboard } from "@valenced/externals/react-native-clipboard";
-import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Pressable, ScrollView, View } from "react-native";
 import {
     detectCurrentDmTarget,
     getActiveIdentity,
     getIncomingPolicy,
     getLockRecord,
-    getSavedSessionCount,
     getWorkerUrl,
     hasSavedCustomSessions,
     isCooldownActive,
     isSessionLocked,
     openOrCreateDmChannel,
     setIncomingPolicy,
-    setWorkerUrl,
-    showToast
+    setWorkerUrl
 } from "./storage";
 import type { ValencedSwapTransport } from "./transport";
 import {
     clampLockMinutes,
     DEFAULT_WORKER_URL,
-    formatRemainingTime,
     generateRoomCode,
     type IncomingSwapRequest,
-    LOCK_PRESETS,
     MODE_COPY,
     type OnlineDirectoryUser,
     type SwapMode
 } from "./types";
 
-const { AlertActionButton, AlertModal, Button, Card, Stack, TableRowGroup, TableSwitchRow, Text, TextInput } =
-    Design;
+const { AlertActionButton, AlertModal, Text, TextInput } = Design;
 
-const SECTION_CARD_STYLE = {
-    padding: 14,
-    borderRadius: 12,
-    backgroundColor: "#232428",
-    borderColor: "#35373c",
-    borderWidth: 1
+const LOCK_SELECT_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
+    { value: "0", label: "Off (No limit)" },
+    { value: "5", label: "5 minutes" },
+    { value: "15", label: "15 minutes" },
+    { value: "30", label: "30 minutes" },
+    { value: "60", label: "1 hour" },
+    { value: "180", label: "3 hours" },
+    { value: "360", label: "6 hours" },
+    { value: "720", label: "12 hours" },
+    { value: "1440", label: "24 hours (Max)" },
+    { value: "custom", label: "Custom (1-1440 min)" }
+];
+
+const MODE_PROMPTS: Record<
+    SwapMode,
+    {
+        title: string;
+        desc: (name: string, id: string, timerText: string) => string;
+        sent: (name: string) => string;
+    }
+> = {
+    swap: {
+        title: "Confirm Swap Request",
+        desc: (name, id, timerText) =>
+            `Send swap request to ${name} (${id})? Both sessions will be exchanged.${timerText}`,
+        sent: name => `Swap request sent to ${name}. Waiting for partner response (30s timeout)...`
+    },
+    possess: {
+        title: "Confirm Request Possess",
+        desc: (name, id, timerText) => `Request to use ${name}'s (${id}) Discord session?${timerText}`,
+        sent: name => `Possess request sent to ${name}. Waiting for partner response (30s timeout)...`
+    },
+    possess_invite: {
+        title: "Confirm Invite Possess",
+        desc: (name, id, timerText) => `Invite ${name} (${id}) to use your Discord session?${timerText}`,
+        sent: name => `Possess invite sent to ${name}. Waiting for partner response (30s timeout)...`
+    }
 };
 
-function SectionCard({ children, accentBorder }: { children: ReactNode; accentBorder?: string }) {
+const INCOMING_MODAL_COPY: Record<
+    SwapMode,
+    {
+        title: (name: string) => string;
+        body: string;
+        lockToReceiver: boolean;
+    }
+> = {
+    swap: {
+        title: name => `${name} wants to swap`,
+        body: "Tap Accept to accept and swap your Discord session with this user.",
+        lockToReceiver: true
+    },
+    possess: {
+        title: name => `${name} wants to possess your session`,
+        body: "Tap Accept to let this user use your Discord session. Your own session will remain unchanged.",
+        lockToReceiver: false
+    },
+    possess_invite: {
+        title: name => `${name} invites you to possess their session`,
+        body: "Tap Accept to enter this user's Discord session. Your current session will switch to theirs.",
+        lockToReceiver: true
+    }
+};
+
+function formatDurationPadded(ms: number): string {
+    const totalSec = Math.max(0, Math.ceil(ms / 1000));
+    const hrs = Math.floor(totalSec / 3600);
+    const mins = Math.floor((totalSec % 3600) / 60);
+    const secs = totalSec % 60;
+    return [hrs, mins, secs].map(n => String(n).padStart(2, "0")).join(":");
+}
+
+function formatLockDurationText(minutes: number): string {
+    if (!minutes) return "";
+    if (minutes >= 60 && minutes % 60 === 0) {
+        const hrs = minutes / 60;
+        return `${hrs} ${hrs === 1 ? "hour" : "hours"}`;
+    }
+    return `${minutes} ${minutes === 1 ? "minute" : "minutes"}`;
+}
+
+function formatMinutesLabel(minutes: number): string {
+    if (!minutes) return "";
+    return ` (Timed Lockout: ${formatLockDurationText(minutes)})`;
+}
+
+function normalizeAndValidateWorkerUrl(rawUrl: string): string {
+    let trimmed = typeof rawUrl === "string" ? rawUrl.trim() : "";
+    if (!trimmed) throw new Error("Worker URL cannot be empty.");
+    if (/^https:\/\//i.test(trimmed)) trimmed = "wss://" + trimmed.slice("https://".length);
+    else if (/^http:\/\//i.test(trimmed)) trimmed = "ws://" + trimmed.slice("http://".length);
+    else if (!/^[a-z]+:\/\//i.test(trimmed)) trimmed = "wss://" + trimmed;
+    trimmed = trimmed.replace(/\/+$/, "");
+
+    let parsed: URL;
+    try {
+        parsed = new URL(trimmed);
+    } catch {
+        throw new Error("Invalid Worker URL format.");
+    }
+    if (parsed.protocol !== "wss:" && parsed.protocol !== "ws:") {
+        throw new Error("Worker URL must use wss://, ws://, https://, or http://.");
+    }
+    if (!parsed.hostname) {
+        throw new Error("Worker URL must include a valid hostname.");
+    }
+    return trimmed;
+}
+
+type ExtBtnVariant = "primary" | "secondary" | "possessReq" | "possessInv" | "danger";
+
+function ExtButton({
+    text,
+    variant,
+    onPress,
+    disabled = false,
+    compact = false,
+    grow = false,
+    paddingVertical,
+    fontSize
+}: {
+    text: string;
+    variant: ExtBtnVariant;
+    onPress: () => void;
+    disabled?: boolean;
+    compact?: boolean;
+    grow?: boolean;
+    paddingVertical?: number;
+    fontSize?: number;
+}) {
+    const bgMap: Record<ExtBtnVariant, string> = {
+        primary: "#5865f2",
+        secondary: "#3a3c41",
+        possessReq: "#248046",
+        possessInv: "#7c3aed",
+        danger: "#da373c"
+    };
+    const fgMap: Record<ExtBtnVariant, string> = {
+        primary: "#ffffff",
+        secondary: "#dbdee1",
+        possessReq: "#ffffff",
+        possessInv: "#ffffff",
+        danger: "#ffffff"
+    };
+
+    const padV = paddingVertical ?? (compact ? 6 : variant === "danger" ? 8 : 10);
+    const padH = compact ? 10 : 12;
+    const fSize = fontSize ?? (compact ? 11 : variant === "danger" ? 12 : 13);
+
     return (
-        <Card
-            border="normal"
-            variant="secondary"
-            style={accentBorder ? { ...SECTION_CARD_STYLE, borderColor: accentBorder } : SECTION_CARD_STYLE}
+        <Pressable
+            disabled={disabled}
+            onPress={onPress}
+            style={{
+                backgroundColor: bgMap[variant],
+                borderRadius: 6,
+                paddingVertical: padV,
+                paddingHorizontal: padH,
+                alignItems: "center",
+                justifyContent: "center",
+                opacity: disabled ? 0.5 : 1,
+                flex: grow ? 1 : undefined
+            }}
         >
-            <Stack spacing={10}>{children}</Stack>
-        </Card>
+            <Text variant="text-sm/semibold" numberOfLines={1} style={{ color: fgMap[variant], fontSize: fSize }}>
+                {text}
+            </Text>
+        </Pressable>
     );
 }
 
-function StatusPill({
-    text,
-    tone
-}: {
-    text: string;
-    tone: "green" | "red" | "amber" | "blurple" | "muted";
-}) {
-    const palette =
-        tone === "green"
-            ? { bg: "rgba(35, 165, 90, 0.20)", fg: "#3ba55d" }
-            : tone === "red"
-              ? { bg: "rgba(242, 63, 67, 0.20)", fg: "#f23f43" }
-              : tone === "amber"
-                ? { bg: "rgba(240, 178, 50, 0.20)", fg: "#f0b232" }
-                : tone === "blurple"
-                  ? { bg: "rgba(88, 101, 242, 0.24)", fg: "#949cf7" }
-                  : { bg: "rgba(181, 186, 193, 0.14)", fg: "#b5bac1" };
+function StatusBadge({ text, connected }: { text: string; connected: boolean }) {
     return (
         <View
             style={{
-                backgroundColor: palette.bg,
-                paddingHorizontal: 8,
-                paddingVertical: 3,
-                borderRadius: 999
+                backgroundColor: connected ? "#248046" : "#3a3c41",
+                borderRadius: 4,
+                paddingVertical: 2,
+                paddingHorizontal: 7
             }}
         >
-            <Text variant="text-xs/semibold" style={{ color: palette.fg }}>
+            <Text variant="text-xs/semibold" style={{ color: connected ? "#ffffff" : "#b5bac1", fontSize: 10 }}>
                 {text}
             </Text>
         </View>
+    );
+}
+
+function PillToggle({
+    checked,
+    onToggle,
+    warn = false
+}: {
+    checked: boolean;
+    onToggle: (next: boolean) => void;
+    warn?: boolean;
+}) {
+    const trackColor = checked ? (warn ? "#da373c" : "#248046") : "#4e5058";
+    return (
+        <Pressable
+            onPress={() => onToggle(!checked)}
+            style={{
+                width: 36,
+                height: 20,
+                borderRadius: 999,
+                backgroundColor: trackColor,
+                justifyContent: "center",
+                paddingHorizontal: 3
+            }}
+        >
+            <View
+                style={{
+                    width: 14,
+                    height: 14,
+                    borderRadius: 7,
+                    backgroundColor: "#ffffff",
+                    alignSelf: checked ? "flex-end" : "flex-start"
+                }}
+            />
+        </Pressable>
     );
 }
 
@@ -101,6 +266,12 @@ function IncomingAlertContent({
     const [busy, setBusy] = useState(false);
 
     useEffect(() => {
+        const unsub = transport.subscribe(() => {
+            const snap = transport.getSnapshot();
+            if (!snap.pendingIncomingList.some(r => r.reqId === request.reqId)) {
+                AlertActionCreators.dismissAlert(alertKey);
+            }
+        });
         const timer = setInterval(() => {
             const left = Math.max(0, request.expiresAt - Date.now());
             setRemainingMs(left);
@@ -109,14 +280,14 @@ function IncomingAlertContent({
                 AlertActionCreators.dismissAlert(alertKey);
             }
         }, 250);
-        return () => clearInterval(timer);
-    }, [request.expiresAt, alertKey]);
+        return () => {
+            unsub();
+            clearInterval(timer);
+        };
+    }, [request.reqId, request.expiresAt, alertKey, transport]);
 
-    const copy = MODE_COPY[request.mode];
-    const lockLine =
-        request.lockMinutes > 0
-            ? `Timed Lockout: ${request.lockMinutes}m (locks Switch Accounts & Log Out until timer ends or Force Stop).`
-            : "Timer: No Timer (you can return anytime).";
+    const copy = INCOMING_MODAL_COPY[request.mode] || INCOMING_MODAL_COPY.swap;
+    const mins = clampLockMinutes(request.lockMinutes);
 
     const handleAccept = async () => {
         if (busy) return;
@@ -124,8 +295,7 @@ function IncomingAlertContent({
         try {
             await transport.acceptIncomingRequest(request.reqId);
             AlertActionCreators.dismissAlert(alertKey);
-        } catch (err) {
-            showToast((err as Error)?.message || "Failed to accept request.", "failure");
+        } catch {
             setBusy(false);
         }
     };
@@ -142,17 +312,21 @@ function IncomingAlertContent({
 
     return (
         <AlertModal
-            title={`${copy.noun} (${Math.ceil(remainingMs / 1000)}s)`}
-            content={copy.incomingTitle(request.fromName)}
+            title={copy.title(request.fromName)}
+            content={copy.body}
             extraContent={
-                <Stack spacing={8}>
-                    <Text variant="text-sm/normal" style={{ color: "#b5bac1" }}>
-                        {copy.incomingDesc(request.fromName)}
+                <View style={{ gap: 6 }}>
+                    {mins > 0 && (
+                        <Text variant="text-xs/semibold" style={{ color: "#f0b232" }}>
+                            {copy.lockToReceiver
+                                ? `Timed Lockout (${formatLockDurationText(mins)}): you will be locked from outgoing requests and Discord Switch Accounts until the timer ends or you Force Stop.`
+                                : `Requester Timed Lockout (${formatLockDurationText(mins)}): only the requester is locked.`}
+                        </Text>
+                    )}
+                    <Text variant="text-xs/normal" style={{ color: "#949ba4" }}>
+                        Expires in {Math.ceil(remainingMs / 1000)}s
                     </Text>
-                    <Text variant="text-xs/semibold" style={{ color: "#f0b232" }}>
-                        {lockLine}
-                    </Text>
-                </Stack>
+                </View>
             }
             actions={
                 <>
@@ -180,7 +354,7 @@ export function openIncomingSwapAlert(transport: ValencedSwapTransport, req: Inc
         alertKey,
         <IncomingAlertContent transport={transport} request={req} alertKey={alertKey} />,
         () => {
-            // Dismiss callback intentionally keeps pending request reachable if closed accidentally before timeout.
+            // Keep request reachable from dashboard if dismissed early.
         },
         { dismissable: true }
     );
@@ -188,16 +362,16 @@ export function openIncomingSwapAlert(transport: ValencedSwapTransport, req: Inc
 
 export function DiscordSwapDashboard({ transport }: { transport: ValencedSwapTransport }) {
     const [, setTick] = useState(0);
-    const [tab, setTab] = useState<"solo" | "online" | "group" | "settings">("solo");
+    const [activeTab, setActiveTab] = useState<"one" | "online" | "group">("one");
 
     const detected = useMemo(() => detectCurrentDmTarget(), []);
     const [targetId, setTargetId] = useState<string>(detected?.userId || "");
-    const [targetName, setTargetName] = useState<string>(detected?.name || "");
-    const [partnerOnline, setPartnerOnline] = useState<boolean | null>(null);
-    const [checkingOnline, setCheckingOnline] = useState(false);
+    const [targetName, setTargetName] = useState<string>(detected?.name || "User");
+    const [isTargetOnline, setIsTargetOnline] = useState<boolean | null>(null);
 
-    const [lockMinutes, setLockMinutes] = useState<number>(0);
-    const [customMinutes, setCustomMinutes] = useState<string>("");
+    const [lockSelectVal, setLockSelectVal] = useState<string>("0");
+    const [timerPickerOpen, setTimerPickerOpen] = useState(false);
+    const [customMinutes, setCustomMinutes] = useState<string>("10");
     const [joinCodeInput, setJoinCodeInput] = useState<string>("");
     const [busyAction, setBusyAction] = useState(false);
 
@@ -206,10 +380,23 @@ export function DiscordSwapDashboard({ transport }: { transport: ValencedSwapTra
     const [onlineError, setOnlineError] = useState<string | null>(null);
     const [onlineSearch, setOnlineSearch] = useState("");
     const [openingDmUserId, setOpeningDmUserId] = useState<string | null>(null);
+    const [refreshingOnline, setRefreshingOnline] = useState(false);
 
+    const [settingsOpen, setSettingsOpen] = useState(false);
     const [workerInput, setWorkerInput] = useState(() => getWorkerUrl());
+    const [settingsError, setSettingsError] = useState("");
+    const [settingsBusy, setSettingsBusy] = useState(false);
     const [syncJoinInput, setSyncJoinInput] = useState("");
     const [syncBusy, setSyncBusy] = useState(false);
+
+    const [statusState, setStatusState] = useState<{
+        text: string;
+        variant: "info" | "success" | "error";
+    } | null>(null);
+
+    const showStatus = useCallback((text: string, variant: "info" | "success" | "error" = "info") => {
+        setStatusState({ text, variant });
+    }, []);
 
     useEffect(() => {
         const unsub = transport.subscribe(() => setTick(t => t + 1));
@@ -222,115 +409,190 @@ export function DiscordSwapDashboard({ transport }: { transport: ValencedSwapTra
 
     const snap = transport.getSnapshot();
     const identity = getActiveIdentity();
+    const myUserId = identity.userId;
+    const myName = identity.name;
     const hasCustomTokens = hasSavedCustomSessions();
-    const savedCount = getSavedSessionCount();
     const lockRecord = getLockRecord();
     const policy = getIncomingPolicy();
     const now = Date.now();
     const locked = isSessionLocked(now);
     const cooldown = isCooldownActive(now);
+    const lockActive = locked || cooldown;
 
-    const refreshStatus = useCallback(
+    const refreshTargetOnline = useCallback(
         async (uid: string) => {
             const clean = uid.trim();
             if (!/^\d{15,22}$/.test(clean)) {
-                setPartnerOnline(null);
+                setIsTargetOnline(null);
                 return;
             }
-            setCheckingOnline(true);
+            const res = await transport.checkPartnerOnline(clean);
+            setIsTargetOnline(res.online);
+        },
+        [transport]
+    );
+
+    const refreshOnlineDirectory = useCallback(
+        async (silent = false) => {
+            setRefreshingOnline(true);
+            if (!silent) setOnlineError(null);
             try {
-                const res = await transport.checkPartnerOnline(clean);
-                setPartnerOnline(res.online);
+                const users = await transport.fetchOnlineDirectory();
+                setOnlineUsers(users);
+                setOnlineLoaded(true);
+                setOnlineError(null);
+            } catch (err) {
+                if (!silent) {
+                    setOnlineError((err as Error)?.message || "Failed to load online users.");
+                }
             } finally {
-                setCheckingOnline(false);
+                setRefreshingOnline(false);
             }
         },
         [transport]
     );
 
-    const refreshOnlineDirectory = useCallback(async () => {
-        setOnlineError(null);
-        try {
-            const users = await transport.fetchOnlineDirectory();
-            setOnlineUsers(users);
-            setOnlineLoaded(true);
-        } catch (err) {
-            setOnlineError((err as Error)?.message || "Failed to load online users.");
-        }
-    }, [transport]);
-
     useEffect(() => {
-        if (tab === "online" && !onlineLoaded) {
-            void refreshOnlineDirectory();
-        }
-    }, [tab, onlineLoaded, refreshOnlineDirectory]);
+        void refreshOnlineDirectory(true);
+    }, [refreshOnlineDirectory]);
 
     useEffect(() => {
         if (detected?.userId) {
             setTargetId(detected.userId);
-            setTargetName(detected.name);
-            void refreshStatus(detected.userId);
+            setTargetName(detected.name || "User");
+            void refreshTargetOnline(detected.userId);
         }
-    }, [detected?.userId, detected?.name, refreshStatus]);
+    }, [detected?.userId, detected?.name, refreshTargetOnline]);
 
-    const effectiveLockMinutes =
-        customMinutes.trim() !== "" ? clampLockMinutes(customMinutes) : clampLockMinutes(lockMinutes);
-
-    const handleUseCurrentDm = () => {
-        const cur = detectCurrentDmTarget();
-        if (!cur) {
-            showToast("Open a 1-on-1 DM channel first to auto-detect partner.", "failure");
-            return;
+    useEffect(() => {
+        if (snap.groupState.connected && snap.groupState.roomCode) {
+            setActiveTab("group");
         }
-        setTargetId(cur.userId);
-        setTargetName(cur.name);
-        void refreshStatus(cur.userId);
+    }, [snap.groupState.connected, snap.groupState.roomCode]);
+
+    useEffect(() => {
+        if (snap.banner) {
+            setStatusState({
+                text: snap.banner.text,
+                variant:
+                    snap.banner.kind === "error"
+                        ? "error"
+                        : snap.banner.kind === "success"
+                          ? "success"
+                          : "info"
+            });
+        }
+    }, [snap.banner?.timestamp, snap.banner?.text, snap.banner?.kind]);
+
+    useEffect(() => {
+        if (activeTab === "one" && isTargetOnline === false && targetId && !lockActive && !statusState) {
+            showStatus(
+                `${targetName} is currently offline (extension/plugin not active or disconnected). Requests cannot be sent.`,
+                "error"
+            );
+        }
+    }, [activeTab, isTargetOnline, targetId, targetName, lockActive, statusState, showStatus]);
+
+    const getSelectedLockMinutes = () => {
+        if (lockSelectVal === "custom") {
+            const val = Number.parseInt(customMinutes, 10);
+            if (!Number.isFinite(val) || val < 1) return 1;
+            return Math.min(1440, val);
+        }
+        return clampLockMinutes(lockSelectVal);
     };
 
-    const handleSendSolo = (mode: SwapMode) => {
-        if (busyAction) return;
-        const cleanId = targetId.trim();
-        if (!cleanId) {
-            showToast("Open a DM or enter a Target User ID first.", "failure");
+    const showTimerSection =
+        !lockActive &&
+        (activeTab === "one" || (activeTab === "group" && Boolean(snap.groupState.connected && snap.groupState.isHost)));
+
+    const otherOnlineUsers = onlineUsers.filter(u => !myUserId || String(u.userId) !== String(myUserId));
+    const filteredOnlineUsers = onlineSearch.trim()
+        ? otherOnlineUsers.filter(u => {
+              const q = onlineSearch.trim().toLowerCase();
+              return u.name.toLowerCase().includes(q) || u.userId.toLowerCase().includes(q);
+          })
+        : otherOnlineUsers;
+
+    const handleSelectTab = (tab: "one" | "online" | "group") => {
+        setActiveTab(tab);
+        if (tab === "group" && statusState?.text.includes("currently offline")) {
+            setStatusState(null);
+        }
+        if (tab === "online") {
+            void refreshOnlineDirectory(false);
+        }
+    };
+
+    const handleOpenDmFromOnline = async (user: OnlineDirectoryUser) => {
+        if (openingDmUserId) return;
+        setOpeningDmUserId(user.userId);
+        try {
+            const res = await openOrCreateDmChannel(user.userId, user.name);
+            setTargetId(res.targetUserId);
+            setTargetName(res.targetName || user.name || "User");
+            setIsTargetOnline(true);
+            setActiveTab("one");
+            showStatus(`Opened DM with ${res.targetName}. Ready to Swap or Possess.`, "success");
+        } catch (err) {
+            showStatus(`Error: ${(err as Error)?.message || "Failed to open DM."}`, "error");
+        } finally {
+            setOpeningDmUserId(null);
+        }
+    };
+
+    const handleGoBack = async (target: "previous" | "original") => {
+        const res =
+            target === "previous"
+                ? await transport.performLocalGoBackPrevious()
+                : await transport.performLocalGoBackOriginal();
+        if (!res.ok) {
+            showStatus(`Error: ${res.error || "Failed to return to session."}`, "error");
             return;
         }
-        const partnerLabel = targetName.trim() || cleanId;
+        showStatus(
+            target === "original" ? "Restoring your original session..." : "Restoring your previous session...",
+            "info"
+        );
+    };
+
+    const openRequestConfirmModal = (mode: SwapMode) => {
+        if (
+            lockActive ||
+            busyAction ||
+            !targetId ||
+            !snap.inboxConnected ||
+            Boolean(snap.outgoingRequest) ||
+            isTargetOnline === false
+        ) {
+            return;
+        }
+        const mins = getSelectedLockMinutes();
+        const prompt = MODE_PROMPTS[mode];
         const alertKey = `dswap-confirm-${Date.now()}`;
-        const lockNote =
-            effectiveLockMinutes > 0
-                ? `Timed Lockout (${effectiveLockMinutes}m): outgoing requests and Switch Accounts will be locked.`
-                : "No Timer: you can return anytime with Back (Previous) / Back (Original).";
 
         AlertActionCreators.openAlert(
             alertKey,
             <AlertModal
-                title={`Confirm ${MODE_COPY[mode].label}`}
-                content={MODE_COPY[mode].requestDesc(partnerLabel)}
-                extraContent={
-                    <Text variant="text-xs/normal" style={{ color: "#b5bac1" }}>
-                        {lockNote}
-                    </Text>
-                }
+                title={prompt.title}
+                content={prompt.desc(targetName, targetId, formatMinutesLabel(mins))}
                 actions={
                     <>
                         <AlertActionButton
                             variant="primary"
-                            text="Send Request"
+                            text="Confirm"
                             onPress={() => {
                                 AlertActionCreators.dismissAlert(alertKey);
                                 setBusyAction(true);
                                 void transport
                                     .sendSwapRequest({
-                                        targetUserId: cleanId,
-                                        targetName: partnerLabel,
+                                        targetUserId: targetId,
+                                        targetName: targetName || targetId,
                                         mode,
-                                        lockMinutes: effectiveLockMinutes
+                                        lockMinutes: mins
                                     })
-                                    .catch(err => {
-                                        const msg = (err as Error)?.message || "Failed to send request.";
-                                        transport.setBanner("error", msg);
-                                        showToast(msg, "failure");
-                                    })
+                                    .then(() => showStatus(prompt.sent(targetName), "info"))
+                                    .catch(err => showStatus(`Error: ${(err as Error)?.message || "Failed to send request."}`, "error"))
                                     .finally(() => setBusyAction(false));
                             }}
                         />
@@ -347,163 +609,32 @@ export function DiscordSwapDashboard({ transport }: { transport: ValencedSwapTra
         );
     };
 
-    const handleOpenDmFromOnline = async (user: OnlineDirectoryUser) => {
-        if (openingDmUserId) return;
-        setOpeningDmUserId(user.userId);
-        try {
-            const res = await openOrCreateDmChannel(user.userId, user.name);
-            setTargetId(res.targetUserId);
-            setTargetName(res.targetName);
-            setPartnerOnline(true);
-            setTab("solo");
-            showToast(`Opened DM with ${res.targetName}.`, "success");
-        } catch (err) {
-            showToast((err as Error)?.message || "Failed to open DM.", "failure");
-        } finally {
-            setOpeningDmUserId(null);
-        }
-    };
-
-    const handleCreateRoom = async () => {
-        if (busyAction) return;
-        setBusyAction(true);
-        try {
-            await transport.joinGroupRoom(generateRoomCode(), true);
-        } catch (err) {
-            showToast((err as Error)?.message || "Failed to create room.", "failure");
-        } finally {
-            setBusyAction(false);
-        }
-    };
-
-    const handleJoinRoom = async () => {
-        if (busyAction) return;
-        setBusyAction(true);
-        try {
-            await transport.joinGroupRoom(joinCodeInput, false);
-        } catch (err) {
-            showToast((err as Error)?.message || "Failed to join room.", "failure");
-        } finally {
-            setBusyAction(false);
-        }
-    };
-
-    const handleStartGroup = async () => {
-        if (busyAction) return;
-        setBusyAction(true);
-        try {
-            await transport.startGroupSwap(effectiveLockMinutes);
-        } catch (err) {
-            showToast((err as Error)?.message || "Failed to start group swap.", "failure");
-        } finally {
-            setBusyAction(false);
-        }
-    };
-
-    const handleSaveWorkerUrl = async () => {
-        const trimmed = workerInput.trim();
-        if (!trimmed) {
-            showToast("Worker URL cannot be empty.", "failure");
-            return;
-        }
-        await setWorkerUrl(trimmed);
-        transport.reconnectInboxNow();
-        transport.reconnectSyncNow();
-        showToast("Worker URL updated! Reconnecting...", "success");
-    };
-
-    const handleResetWorkerUrl = async () => {
-        setWorkerInput(DEFAULT_WORKER_URL);
-        await setWorkerUrl(DEFAULT_WORKER_URL);
-        transport.reconnectInboxNow();
-        transport.reconnectSyncNow();
-        showToast("Worker URL reset to default.", "success");
-    };
-
-    const handleCreateSyncCode = async () => {
-        if (syncBusy) return;
-        setSyncBusy(true);
-        try {
-            await transport.createSyncCode();
-            showToast("Sync Code generated and connected!", "success");
-        } catch (err) {
-            showToast((err as Error)?.message || "Failed to generate Sync Code.", "failure");
-        } finally {
-            setSyncBusy(false);
-        }
-    };
-
-    const handleJoinSyncCode = async () => {
-        if (syncBusy) return;
-        if (!syncJoinInput.trim()) {
-            showToast("Enter a Sync Code first.", "failure");
-            return;
-        }
-        setSyncBusy(true);
-        try {
-            await transport.joinSyncCode(syncJoinInput);
-            setSyncJoinInput("");
-            showToast("Linked to Sync Code!", "success");
-        } catch (err) {
-            showToast((err as Error)?.message || "Failed to join Sync Code.", "failure");
-        } finally {
-            setSyncBusy(false);
-        }
-    };
-
-    const handleCopySyncCode = () => {
-        const code = snap.syncState.code;
-        if (!code) return;
-        try {
-            Clipboard.setString(code);
-            showToast("Sync Code copied to clipboard.", "success");
-        } catch {
-            showToast(`Sync Code: ${code}`, "message");
-        }
-    };
-
-    const handleDisconnectSync = async (revoke: boolean) => {
-        if (syncBusy) return;
-        setSyncBusy(true);
-        try {
-            await transport.disconnectSyncCode(revoke);
-            showToast(revoke ? "Sync Code revoked." : "Disconnected from Sync Code.", "message");
-        } catch (err) {
-            showToast((err as Error)?.message || "Failed to update Sync state.", "failure");
-        } finally {
-            setSyncBusy(false);
-        }
-    };
-
-    const handleCopyRoomCode = () => {
-        const code = snap.groupState.roomCode;
-        if (!code) return;
-        try {
-            Clipboard.setString(code);
-            showToast(`Copied room code: ${code}`, "success");
-        } catch {
-            showToast(`Room Code: ${code}`, "message");
-        }
-    };
-
-    const handleConfirmAutoAcceptAlert = () => {
-        const alertKey = `dswap-autoaccept-${Date.now()}`;
+    const openForceStopModal = () => {
+        if (!locked) return;
+        const alertKey = `dswap-forcestop-${Date.now()}`;
         AlertActionCreators.openAlert(
             alertKey,
             <AlertModal
-                title="Enable Auto-Accept?"
-                content="Incoming Swap and Possess requests will be accepted automatically without asking for confirmation."
+                title="Force Stop Timed Lockout?"
+                content="You will return to your original Discord session immediately, but the remaining timer will still prevent sending Request Swap, Request Possess, Invite Possess, and Group Swap until it expires."
                 actions={
                     <>
                         <AlertActionButton
                             variant="destructive"
-                            text="Enable Auto-Accept"
+                            text="Force Stop"
                             onPress={() => {
                                 AlertActionCreators.dismissAlert(alertKey);
-                                void setIncomingPolicy({ autoAccept: true, autoReject: false }).then(() => {
-                                    transport.emitChange();
-                                    showToast("Auto-Accept enabled.", "success");
-                                });
+                                void transport
+                                    .performLocalForceStop()
+                                    .then(() =>
+                                        showStatus(
+                                            "Force stopped. Returned to your normal session; remaining cooldown still prevents outgoing requests.",
+                                            "info"
+                                        )
+                                    )
+                                    .catch(err =>
+                                        showStatus(`Error: ${(err as Error)?.message || "Failed to force stop lockout."}`, "error")
+                                    );
                             }}
                         />
                         <AlertActionButton
@@ -519,781 +650,1034 @@ export function DiscordSwapDashboard({ transport }: { transport: ValencedSwapTra
         );
     };
 
-    const otherOnlineUsers = onlineUsers.filter(u => u.userId !== identity.userId);
-    const filteredOnlineUsers = onlineSearch.trim()
-        ? otherOnlineUsers.filter(
-              u =>
-                  u.name.toLowerCase().includes(onlineSearch.trim().toLowerCase()) ||
-                  u.userId.includes(onlineSearch.trim())
-          )
-        : otherOnlineUsers;
+    const openGroupStartModal = () => {
+        const members = snap.groupState.members;
+        if (lockActive || !snap.groupState.connected || !snap.groupState.isHost || members.length < 2) return;
+        const mins = getSelectedLockMinutes();
+        const alertKey = `dswap-groupstart-${Date.now()}`;
+        AlertActionCreators.openAlert(
+            alertKey,
+            <AlertModal
+                title="Start Random Group Swap?"
+                content={`Randomly swap Discord sessions among all ${members.length} members in room ${snap.groupState.roomCode}?${formatMinutesLabel(mins)}`}
+                actions={
+                    <>
+                        <AlertActionButton
+                            variant="primary"
+                            text="Start Swap"
+                            onPress={() => {
+                                AlertActionCreators.dismissAlert(alertKey);
+                                setBusyAction(true);
+                                void transport
+                                    .startGroupSwap(mins)
+                                    .then(() => showStatus("Shuffling sessions among group members...", "info"))
+                                    .catch(err =>
+                                        showStatus(`Error: ${(err as Error)?.message || "Failed to start group swap."}`, "error")
+                                    )
+                                    .finally(() => setBusyAction(false));
+                            }}
+                        />
+                        <AlertActionButton
+                            variant="secondary"
+                            text="Cancel"
+                            onPress={() => AlertActionCreators.dismissAlert(alertKey)}
+                        />
+                    </>
+                }
+            />,
+            undefined,
+            { dismissable: true }
+        );
+    };
 
-    const isCustomWorkerUrl = workerInput.trim() !== "" && workerInput.trim() !== DEFAULT_WORKER_URL;
+    const openEnableAutoAcceptConfirm = () => {
+        const alertKey = `dswap-autoaccept-${Date.now()}`;
+        AlertActionCreators.openAlert(
+            alertKey,
+            <AlertModal
+                title="Enable Auto-Accept?"
+                content="Anyone who sends a Swap or Possess request while Discord is open will be accepted automatically without asking for confirmation. Only enable this with people you trust."
+                actions={
+                    <>
+                        <AlertActionButton
+                            variant="destructive"
+                            text="Enable Auto-Accept"
+                            onPress={() => {
+                                AlertActionCreators.dismissAlert(alertKey);
+                                void applyAutoPolicy({ autoAccept: true, autoReject: false });
+                            }}
+                        />
+                        <AlertActionButton
+                            variant="secondary"
+                            text="Cancel"
+                            onPress={() => AlertActionCreators.dismissAlert(alertKey)}
+                        />
+                    </>
+                }
+            />,
+            undefined,
+            { dismissable: true }
+        );
+    };
+
+    const applyAutoPolicy = async (payload: { autoAccept?: boolean; autoReject?: boolean }) => {
+        setSettingsError("");
+        try {
+            const updated = await setIncomingPolicy(payload);
+            transport.emitChange();
+            if (updated.autoAccept) {
+                showStatus("Auto-Accept enabled. Incoming Swap/Possess requests will be accepted automatically.", "info");
+            } else if (updated.autoReject) {
+                showStatus("Auto-Reject enabled. Incoming requests will be declined automatically.", "info");
+            } else {
+                showStatus("Auto-Accept / Auto-Reject disabled. Requests will prompt normally.", "info");
+            }
+        } catch (err) {
+            setSettingsError((err as Error)?.message || "Failed to update incoming request policy.");
+        }
+    };
+
+    const handleCreateRoom = async () => {
+        if (busyAction || lockActive || !myUserId) return;
+        setBusyAction(true);
+        try {
+            const code = generateRoomCode();
+            await transport.joinGroupRoom(code, true);
+            showStatus(`Created group room ${code}. Share the code with partners!`, "success");
+        } catch (err) {
+            showStatus(`Error: ${(err as Error)?.message || "Failed to create group room."}`, "error");
+        } finally {
+            setBusyAction(false);
+        }
+    };
+
+    const handleJoinRoom = async () => {
+        const code = joinCodeInput.trim();
+        if (!code) {
+            showStatus("Enter a room code to join.", "error");
+            return;
+        }
+        if (busyAction || lockActive || !myUserId) return;
+        setBusyAction(true);
+        try {
+            await transport.joinGroupRoom(code, false);
+            setJoinCodeInput("");
+            showStatus(`Joined group room ${code.toUpperCase()}.`, "success");
+        } catch (err) {
+            showStatus(`Error: ${(err as Error)?.message || "Failed to join group room."}`, "error");
+        } finally {
+            setBusyAction(false);
+        }
+    };
+
+    const handleOpenSettings = () => {
+        setSettingsError("");
+        setWorkerInput(getWorkerUrl());
+        setSettingsOpen(true);
+    };
+
+    const handleSaveWorkerUrl = async (reset = false) => {
+        setSettingsError("");
+        setSettingsBusy(true);
+        try {
+            const nextUrl = reset ? DEFAULT_WORKER_URL : normalizeAndValidateWorkerUrl(workerInput);
+            setWorkerInput(nextUrl);
+            await setWorkerUrl(nextUrl);
+            transport.reconnectInboxNow();
+            transport.reconnectSyncNow();
+            setSettingsOpen(false);
+            setTimeout(() => void refreshOnlineDirectory(true), 400);
+            showStatus(
+                reset ? `Worker URL reset to default (${nextUrl}).` : `Worker URL updated to ${nextUrl}.`,
+                "success"
+            );
+        } catch (err) {
+            setSettingsError((err as Error)?.message || "Failed to update Worker URL.");
+        } finally {
+            setSettingsBusy(false);
+        }
+    };
+
+    const handleGenerateSyncCode = async () => {
+        setSettingsError("");
+        setSyncBusy(true);
+        try {
+            const st = await transport.createSyncCode();
+            try {
+                Clipboard.setString(st.code || "");
+                showStatus(`Sync Code generated & copied: ${st.code}`, "success");
+            } catch {
+                showStatus(`Sync Code generated: ${st.code}`, "success");
+            }
+        } catch (err) {
+            setSettingsError((err as Error)?.message || "Failed to generate Sync Code.");
+        } finally {
+            setSyncBusy(false);
+        }
+    };
+
+    const handleJoinSyncCode = async () => {
+        setSettingsError("");
+        const clean = syncJoinInput.trim();
+        if (!clean) {
+            setSettingsError("Enter a Sync Code to join.");
+            return;
+        }
+        setSyncBusy(true);
+        try {
+            const st = await transport.joinSyncCode(clean);
+            setSyncJoinInput("");
+            showStatus(`Synced with code ${st.code}.`, "success");
+        } catch (err) {
+            setSettingsError((err as Error)?.message || "Failed to join Sync Code.");
+        } finally {
+            setSyncBusy(false);
+        }
+    };
+
+    const handleDisconnectSync = async (revoke: boolean) => {
+        setSettingsError("");
+        setSyncBusy(true);
+        try {
+            await transport.disconnectSyncCode(revoke);
+            showStatus(revoke ? "Sync Code revoked for all devices." : "Disconnected from Sync room.", "info");
+        } catch (err) {
+            setSettingsError((err as Error)?.message || "Failed to update Sync state.");
+        } finally {
+            setSyncBusy(false);
+        }
+    };
+
+    const actionDisabled =
+        lockActive ||
+        busyAction ||
+        !targetId ||
+        !snap.inboxConnected ||
+        Boolean(snap.outgoingRequest) ||
+        isTargetOnline === false;
+
+    const targetBoxText = targetId
+        ? `Target: ${targetName} (${targetId})${isTargetOnline === true ? " • Online" : isTargetOnline === false ? " • Offline" : ""}`
+        : myUserId
+          ? `Listening (ID: ${myUserId}). Open a DM to start.`
+          : "Open a logged-in Discord session.";
+
+    const selectedTimerLabel =
+        LOCK_SELECT_OPTIONS.find(o => o.value === lockSelectVal)?.label || "Off (No limit)";
 
     return (
         <ScrollView
-            style={{ flex: 1 }}
-            contentContainerStyle={{ padding: 14, paddingBottom: 36 }}
+            style={{ flex: 1, backgroundColor: "#1e1f22" }}
+            contentContainerStyle={{ padding: 16, paddingBottom: 36 }}
             keyboardShouldPersistTaps="handled"
             showsVerticalScrollIndicator={false}
         >
-            <Stack spacing={12}>
-                {/* Header & Active Session Summary */}
-                <SectionCard>
-                    <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 1 }}>
-                            <Text variant="heading-md/bold" style={{ color: "#ffffff" }}>
-                                Discord Swap
-                            </Text>
-                            <StatusPill text="v3.2.5" tone="blurple" />
-                        </View>
-                        <StatusPill
-                            text={snap.inboxConnected ? "Inbox Ready" : "Connecting"}
-                            tone={snap.inboxConnected ? "green" : "amber"}
-                        />
-                    </View>
-
-                    <View
-                        style={{
-                            backgroundColor: "#1a1b1e",
-                            borderRadius: 10,
-                            padding: 10,
-                            borderWidth: 1,
-                            borderColor: "#2e3035",
-                            gap: 4
-                        }}
-                    >
-                        <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-                            <Text variant="eyebrow" style={{ color: "#949ba4" }}>
-                                Active Account
-                            </Text>
-                            {hasCustomTokens && <StatusPill text={`${savedCount} in stack`} tone="blurple" />}
-                        </View>
-                        <Text variant="text-md/semibold" style={{ color: "#ffffff" }}>
-                            {identity.name}
-                        </Text>
-                        <Text variant="text-xs/normal" style={{ color: "#949ba4" }}>
-                            {identity.userId ? `User ID: ${identity.userId}` : "No active session"}
-                        </Text>
-                    </View>
-
-                    {snap.syncState.paired && (
-                        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-                            <Text variant="text-xs/semibold" style={{ color: "#b5bac1" }}>
-                                Multi-Device Sync
-                            </Text>
-                            <StatusPill
-                                text={
-                                    snap.syncState.connected
-                                        ? `Synced (${snap.syncState.deviceCount})`
-                                        : "Reconnecting..."
-                                }
-                                tone={snap.syncState.connected ? "green" : "amber"}
-                            />
-                        </View>
-                    )}
-
-                    {locked && lockRecord && (
-                        <View
-                            style={{
-                                backgroundColor: "rgba(242, 63, 67, 0.14)",
-                                borderRadius: 8,
-                                padding: 8,
-                                borderWidth: 1,
-                                borderColor: "rgba(242, 63, 67, 0.4)"
-                            }}
-                        >
-                            <Text variant="text-xs/semibold" style={{ color: "#f23f43" }}>
-                                Timed Lockout active: {formatRemainingTime(lockRecord.lockedUntil - now)} left
-                            </Text>
-                        </View>
-                    )}
-
-                    {!locked && cooldown && lockRecord && (
-                        <View
-                            style={{
-                                backgroundColor: "rgba(240, 178, 50, 0.14)",
-                                borderRadius: 8,
-                                padding: 8,
-                                borderWidth: 1,
-                                borderColor: "rgba(240, 178, 50, 0.4)"
-                            }}
-                        >
-                            <Text variant="text-xs/semibold" style={{ color: "#f0b232" }}>
-                                Cooldown active: {formatRemainingTime(lockRecord.lockedUntil - now)} left
-                            </Text>
-                        </View>
-                    )}
-
-                    {(hasCustomTokens || locked) && (
-                        <Stack direction="horizontal" spacing={8}>
-                            {!locked && hasCustomTokens && (
-                                <>
-                                    <Button
-                                        grow
-                                        size="sm"
-                                        variant="primary"
-                                        text="Back (Previous)"
-                                        onPress={() =>
-                                            void transport
-                                                .performLocalGoBackPrevious()
-                                                .then(r => !r.ok && r.error && showToast(r.error, "failure"))
-                                        }
-                                    />
-                                    <Button
-                                        grow
-                                        size="sm"
-                                        variant="secondary"
-                                        text="Back (Original)"
-                                        onPress={() =>
-                                            void transport
-                                                .performLocalGoBackOriginal()
-                                                .then(r => !r.ok && r.error && showToast(r.error, "failure"))
-                                        }
-                                    />
-                                </>
-                            )}
-                            {locked && (
-                                <Button
-                                    grow
-                                    size="sm"
-                                    variant="destructive"
-                                    text="Force Stop & Return"
-                                    onPress={() => void transport.performLocalForceStop()}
-                                />
-                            )}
-                        </Stack>
-                    )}
-                </SectionCard>
-
-                {/* Pending Incoming Alerts */}
-                {snap.pendingIncomingList.map(req => (
-                    <SectionCard key={req.reqId} accentBorder="#5865f2">
-                        <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-                            <Text variant="text-sm/semibold" style={{ color: "#ffffff", flex: 1 }}>
-                                Incoming {MODE_COPY[req.mode].noun} from {req.fromName}
-                            </Text>
-                            <StatusPill
-                                text={`${Math.max(0, Math.ceil((req.expiresAt - now) / 1000))}s`}
-                                tone="amber"
-                            />
-                        </View>
-                        <Button
-                            size="sm"
-                            variant="primary"
-                            text="Respond"
-                            onPress={() => openIncomingSwapAlert(transport, req)}
-                        />
-                    </SectionCard>
-                ))}
-
-                {snap.banner && (
-                    <View
-                        style={{
-                            backgroundColor:
-                                snap.banner.kind === "error"
-                                    ? "rgba(242, 63, 67, 0.14)"
-                                    : snap.banner.kind === "success"
-                                      ? "rgba(35, 165, 90, 0.14)"
-                                      : "rgba(88, 101, 242, 0.14)",
-                            borderRadius: 10,
-                            padding: 10,
-                            borderWidth: 1,
-                            borderColor:
-                                snap.banner.kind === "error"
-                                    ? "rgba(242, 63, 67, 0.35)"
-                                    : snap.banner.kind === "success"
-                                      ? "rgba(35, 165, 90, 0.35)"
-                                      : "rgba(88, 101, 242, 0.35)"
-                        }}
-                    >
-                        <Text
-                            variant="text-xs/semibold"
-                            style={{
-                                color:
-                                    snap.banner.kind === "error"
-                                        ? "#f23f43"
-                                        : snap.banner.kind === "success"
-                                          ? "#3ba55d"
-                                          : "#f2f3f5"
-                            }}
-                        >
-                            {snap.banner.text}
-                        </Text>
-                    </View>
-                )}
-
-                {/* Segmented Pill Navigation Bar */}
+            {settingsOpen ? (
+                /* Settings View matching extension #settingsModal */
                 <View
                     style={{
-                        flexDirection: "row",
-                        backgroundColor: "#1a1b1e",
-                        borderRadius: 10,
-                        padding: 4,
+                        backgroundColor: "#2b2d31",
                         borderWidth: 1,
-                        borderColor: "#313338",
-                        gap: 4
+                        borderColor: "#3f4147",
+                        borderRadius: 8,
+                        padding: 12
                     }}
                 >
-                    {(
-                        [
-                            { id: "solo", label: "Solo" },
-                            { id: "online", label: `Online (${otherOnlineUsers.length})` },
-                            { id: "group", label: snap.groupState.roomCode ? "Group •" : "Group" },
-                            { id: "settings", label: "Settings" }
-                        ] as const
-                    ).map(item => {
-                        const active = tab === item.id;
-                        return (
-                            <Pressable
-                                key={item.id}
-                                onPress={() => setTab(item.id)}
-                                style={{
-                                    flex: 1,
-                                    height: 34,
-                                    borderRadius: 7,
-                                    backgroundColor: active ? "#5865f2" : "transparent",
-                                    justifyContent: "center",
-                                    alignItems: "center",
-                                    paddingHorizontal: 4
-                                }}
-                            >
-                                <Text
-                                    variant="text-xs/semibold"
-                                    numberOfLines={1}
-                                    style={{ color: active ? "#ffffff" : "#b5bac1" }}
-                                >
-                                    {item.label}
-                                </Text>
-                            </Pressable>
-                        );
-                    })}
-                </View>
+                    <Text variant="text-md/bold" style={{ color: "#ffffff", fontSize: 13, marginBottom: 8 }}>
+                        Settings
+                    </Text>
 
-                {/* Solo Tab */}
-                {tab === "solo" && (
-                    <Stack spacing={12}>
-                        <SectionCard>
-                            <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-                                <Text variant="eyebrow" style={{ color: "#ffffff" }}>
-                                    Target Partner
-                                </Text>
-                                <StatusPill
-                                    text={
-                                        checkingOnline
-                                            ? "Checking..."
-                                            : partnerOnline === true
-                                              ? "Online"
-                                              : partnerOnline === false
-                                                ? "Offline"
-                                                : "Unknown"
-                                    }
-                                    tone={
-                                        checkingOnline
-                                            ? "amber"
-                                            : partnerOnline === true
-                                              ? "green"
-                                              : partnerOnline === false
-                                                ? "red"
-                                                : "muted"
-                                    }
-                                />
-                            </View>
+                    {/* Worker URL */}
+                    <View style={{ marginBottom: 10 }}>
+                        <Text variant="text-xs/semibold" style={{ color: "#b5bac1", fontSize: 11, marginBottom: 5 }}>
+                            Worker URL (wss:// or https://)
+                        </Text>
+                        <TextInput
+                            placeholder={DEFAULT_WORKER_URL}
+                            value={workerInput}
+                            onChange={setWorkerInput}
+                        />
+                        <Text variant="text-xs/normal" style={{ color: "#949ba4", fontSize: 10, marginTop: 4 }}>
+                            Accepts wss:// or https://. Default: {DEFAULT_WORKER_URL}
+                        </Text>
+                        {settingsError !== "" && (
+                            <Text variant="text-xs/normal" style={{ color: "#ff7b7f", fontSize: 11, marginTop: 6 }}>
+                                {settingsError}
+                            </Text>
+                        )}
+                    </View>
 
-                            <TextInput
-                                label="Target User ID"
-                                placeholder="Discord User ID (15-22 digits)"
-                                value={targetId}
-                                clearable
-                                onClear={() => {
-                                    setTargetId("");
-                                    setPartnerOnline(null);
-                                }}
-                                onChange={val => {
-                                    setTargetId(val);
-                                    setPartnerOnline(null);
-                                }}
+                    <View style={{ borderTopWidth: 1, borderTopColor: "#3f4147", marginVertical: 10 }} />
+
+                    {/* Multi-Device Sync */}
+                    <View style={{ marginBottom: 10 }}>
+                        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 6 }}>
+                            <Text variant="text-xs/semibold" style={{ color: "#b5bac1", fontSize: 11 }}>
+                                Multi-Device Sync
+                            </Text>
+                            <StatusBadge
+                                text={
+                                    snap.syncState.paired
+                                        ? snap.syncState.connected
+                                            ? `Synced (${snap.syncState.deviceCount || 1})`
+                                            : "Reconnecting..."
+                                        : "Not Linked"
+                                }
+                                connected={snap.syncState.paired && snap.syncState.connected}
                             />
+                        </View>
 
-                            <TextInput
-                                label="Partner Label (Optional)"
-                                placeholder="DisplayName (username)"
-                                value={targetName}
-                                clearable
-                                onClear={() => setTargetName("")}
-                                onChange={setTargetName}
-                            />
-
-                            <Stack direction="horizontal" spacing={8}>
-                                <Button
-                                    grow
-                                    size="sm"
-                                    variant="secondary"
-                                    text="Detect Active DM"
-                                    onPress={handleUseCurrentDm}
+                        {!snap.syncState.paired ? (
+                            <View style={{ gap: 6 }}>
+                                <ExtButton
+                                    variant="primary"
+                                    text="Generate Sync Code"
+                                    disabled={syncBusy}
+                                    paddingVertical={7}
+                                    fontSize={11}
+                                    onPress={() => void handleGenerateSyncCode()}
                                 />
-                                <Button
-                                    grow
-                                    size="sm"
-                                    variant="secondary"
-                                    text="Check Status"
-                                    disabled={checkingOnline}
-                                    onPress={() => void refreshStatus(targetId)}
-                                />
-                            </Stack>
-                        </SectionCard>
-
-                        <SectionCard>
-                            <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-                                <Text variant="eyebrow" style={{ color: "#ffffff" }}>
-                                    Timed Lockout
-                                </Text>
-                                <StatusPill
-                                    text={effectiveLockMinutes > 0 ? `${effectiveLockMinutes}m lock` : "No Timer"}
-                                    tone={effectiveLockMinutes > 0 ? "amber" : "muted"}
-                                />
-                            </View>
-
-                            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                                {LOCK_PRESETS.map(p => {
-                                    const active = customMinutes.trim() === "" && lockMinutes === p.minutes;
-                                    return (
-                                        <Pressable
-                                            key={p.minutes}
-                                            onPress={() => {
-                                                setLockMinutes(p.minutes);
-                                                setCustomMinutes("");
-                                            }}
-                                            style={{
-                                                flexBasis: "31%",
-                                                flexGrow: 1,
-                                                height: 34,
-                                                borderRadius: 8,
-                                                backgroundColor: active ? "#5865f2" : "#1a1b1e",
-                                                borderWidth: 1,
-                                                borderColor: active ? "#5865f2" : "#35373c",
-                                                justifyContent: "center",
-                                                alignItems: "center"
-                                            }}
-                                        >
-                                            <Text
-                                                variant="text-xs/semibold"
-                                                numberOfLines={1}
-                                                style={{ color: active ? "#ffffff" : "#b5bac1" }}
-                                            >
-                                                {p.label}
-                                            </Text>
-                                        </Pressable>
-                                    );
-                                })}
-                            </View>
-
-                            <TextInput
-                                label="Custom Minutes (1 - 1440)"
-                                placeholder="Leave empty to use preset"
-                                value={customMinutes}
-                                clearable
-                                onClear={() => setCustomMinutes("")}
-                                onChange={setCustomMinutes}
-                            />
-                        </SectionCard>
-
-                        {snap.outgoingRequest && (
-                            <SectionCard accentBorder="#f0b232">
-                                <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-                                    <Text variant="text-sm/semibold" style={{ color: "#ffffff", flex: 1 }}>
-                                        Waiting for {snap.outgoingRequest.targetName}
-                                    </Text>
-                                    <StatusPill
-                                        text={`${Math.max(0, Math.ceil((snap.outgoingRequest.expiresAt - now) / 1000))}s`}
-                                        tone="amber"
+                                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                                    <View style={{ flex: 1 }}>
+                                        <TextInput
+                                            placeholder="Enter code (e.g. K7M9-X4P2-Q8WN)"
+                                            value={syncJoinInput}
+                                            clearable
+                                            onClear={() => setSyncJoinInput("")}
+                                            onChange={v => setSyncJoinInput(v.toUpperCase())}
+                                        />
+                                    </View>
+                                    <ExtButton
+                                        variant="secondary"
+                                        text="Join"
+                                        compact
+                                        disabled={syncBusy}
+                                        onPress={() => void handleJoinSyncCode()}
                                     />
                                 </View>
-                                <Button
-                                    size="sm"
-                                    variant="destructive"
-                                    text="Cancel Request"
-                                    onPress={() => transport.cancelOutgoingRequest()}
-                                />
-                            </SectionCard>
+                            </View>
+                        ) : (
+                            <View>
+                                <View
+                                    style={{
+                                        flexDirection: "row",
+                                        alignItems: "center",
+                                        justifyContent: "space-between",
+                                        marginBottom: 6,
+                                        paddingVertical: 6,
+                                        paddingHorizontal: 8,
+                                        backgroundColor: "#1e1f22",
+                                        borderRadius: 4,
+                                        borderWidth: 1,
+                                        borderColor: "#3f4147",
+                                        gap: 8
+                                    }}
+                                >
+                                    <Text variant="text-xs/bold" style={{ color: "#ffffff", fontSize: 11, letterSpacing: 0.8 }}>
+                                        {snap.syncState.code}
+                                    </Text>
+                                    <ExtButton
+                                        variant="secondary"
+                                        text="Copy"
+                                        compact
+                                        onPress={() => {
+                                            if (!snap.syncState.code) return;
+                                            try {
+                                                Clipboard.setString(snap.syncState.code);
+                                                showStatus(`Copied Sync Code: ${snap.syncState.code}`, "success");
+                                            } catch {
+                                                showStatus(`Sync Code: ${snap.syncState.code}`, "info");
+                                            }
+                                        }}
+                                    />
+                                </View>
+                                <Text variant="text-xs/normal" style={{ color: "#949ba4", fontSize: 10, marginBottom: 4 }}>
+                                    {snap.syncState.connected
+                                        ? snap.syncState.devices.length > 0
+                                            ? `Connected devices: ${snap.syncState.devices.map(d => d.label).join(", ")}`
+                                            : "Connected to Multi-Device Sync room."
+                                        : "Waiting for Sync room connection..."}
+                                </Text>
+                                <Text variant="text-xs/normal" style={{ color: "#f0b232", fontSize: 10, marginBottom: 6 }}>
+                                    Tip: Avoid active simultaneous swaps across Desktop Browser & Mobile, as Discord may force-logout cross-platform tokens.
+                                </Text>
+                                <View style={{ flexDirection: "row", gap: 6 }}>
+                                    <ExtButton
+                                        variant="secondary"
+                                        text="Disconnect"
+                                        grow
+                                        disabled={syncBusy}
+                                        paddingVertical={6}
+                                        fontSize={11}
+                                        onPress={() => void handleDisconnectSync(false)}
+                                    />
+                                    <ExtButton
+                                        variant="danger"
+                                        text="Revoke"
+                                        grow
+                                        disabled={syncBusy}
+                                        paddingVertical={6}
+                                        fontSize={11}
+                                        onPress={() => void handleDisconnectSync(true)}
+                                    />
+                                </View>
+                            </View>
                         )}
+                    </View>
 
-                        <Stack spacing={8}>
-                            <Button
-                                variant="primary"
-                                text="Request Swap"
-                                disabled={busyAction || locked || cooldown}
-                                onPress={() => handleSendSolo("swap")}
+                    <View style={{ borderTopWidth: 1, borderTopColor: "#3f4147", marginVertical: 10 }} />
+
+                    {/* Incoming Requests */}
+                    <View style={{ marginBottom: 10 }}>
+                        <Text variant="text-xs/semibold" style={{ color: "#b5bac1", fontSize: 11, marginBottom: 5 }}>
+                            Incoming Requests
+                        </Text>
+                        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10, paddingVertical: 4 }}>
+                            <View style={{ flex: 1 }}>
+                                <Text variant="text-xs/semibold" style={{ color: "#ffffff", fontSize: 12, marginBottom: 2 }}>
+                                    Auto-Accept Requests
+                                </Text>
+                                <Text variant="text-xs/normal" style={{ color: "#949ba4", fontSize: 10 }}>
+                                    Automatically accept Swap/Possess requests without confirmation.
+                                </Text>
+                            </View>
+                            <PillToggle
+                                checked={policy.autoAccept}
+                                onToggle={next => {
+                                    if (next) {
+                                        openEnableAutoAcceptConfirm();
+                                    } else {
+                                        void applyAutoPolicy({ autoAccept: false });
+                                    }
+                                }}
                             />
-                            <Stack direction="horizontal" spacing={8}>
-                                <Button
-                                    grow
-                                    variant="secondary"
-                                    text="Request Possess"
-                                    disabled={busyAction || locked || cooldown}
-                                    onPress={() => handleSendSolo("possess")}
-                                />
-                                <Button
-                                    grow
-                                    variant="secondary"
-                                    text="Invite Possess"
-                                    disabled={busyAction || locked || cooldown}
-                                    onPress={() => handleSendSolo("possess_invite")}
-                                />
-                            </Stack>
-                        </Stack>
-                    </Stack>
-                )}
+                        </View>
+                        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10, paddingVertical: 4 }}>
+                            <View style={{ flex: 1 }}>
+                                <Text variant="text-xs/semibold" style={{ color: "#ffffff", fontSize: 12, marginBottom: 2 }}>
+                                    Auto-Reject Requests
+                                </Text>
+                                <Text variant="text-xs/normal" style={{ color: "#949ba4", fontSize: 10 }}>
+                                    Automatically decline all incoming requests immediately.
+                                </Text>
+                            </View>
+                            <PillToggle
+                                checked={policy.autoReject}
+                                warn
+                                onToggle={next => {
+                                    void applyAutoPolicy({
+                                        autoReject: next,
+                                        autoAccept: next ? false : policy.autoAccept
+                                    });
+                                }}
+                            />
+                        </View>
+                    </View>
 
-                {/* Online Tab */}
-                {tab === "online" && (
-                    <Stack spacing={12}>
-                        <SectionCard>
-                            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                    {/* Footer */}
+                    <View style={{ flexDirection: "row", gap: 8 }}>
+                        <ExtButton
+                            variant="secondary"
+                            text="Reset"
+                            compact
+                            disabled={settingsBusy}
+                            onPress={() => void handleSaveWorkerUrl(true)}
+                        />
+                        <ExtButton
+                            variant="secondary"
+                            text="Close"
+                            grow
+                            disabled={settingsBusy}
+                            paddingVertical={8}
+                            fontSize={12}
+                            onPress={() => setSettingsOpen(false)}
+                        />
+                        <ExtButton
+                            variant="primary"
+                            text="Save URL"
+                            grow
+                            disabled={settingsBusy}
+                            paddingVertical={8}
+                            fontSize={12}
+                            onPress={() => void handleSaveWorkerUrl(false)}
+                        />
+                    </View>
+                </View>
+            ) : (
+                /* Main Extension-Matching Dashboard */
+                <View>
+                    {/* Header */}
+                    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
+                        <Text variant="text-md/bold" style={{ color: "#ffffff", fontSize: 14 }}>
+                            Discord Swap
+                        </Text>
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                            <Pressable
+                                onPress={handleOpenSettings}
+                                style={{
+                                    backgroundColor: "#2b2d31",
+                                    borderColor: "#3f4147",
+                                    borderWidth: 1,
+                                    borderRadius: 4,
+                                    width: 24,
+                                    height: 22,
+                                    alignItems: "center",
+                                    justifyContent: "center"
+                                }}
+                            >
+                                <Text variant="text-xs/normal" style={{ color: "#b5bac1", fontSize: 13, lineHeight: 14 }}>
+                                    ⚙
+                                </Text>
+                            </Pressable>
+                            <Pressable onPress={() => !snap.inboxConnected && transport.reconnectInboxNow()}>
+                                <StatusBadge
+                                    text={snap.inboxConnected ? "Connected" : "Offline"}
+                                    connected={snap.inboxConnected}
+                                />
+                            </Pressable>
+                        </View>
+                    </View>
+
+                    {/* Policy Banner */}
+                    {(policy.autoAccept || policy.autoReject) && (
+                        <Pressable
+                            onPress={handleOpenSettings}
+                            style={{
+                                backgroundColor: "#2b2d31",
+                                borderWidth: 1,
+                                borderColor: policy.autoReject ? "#da373c" : "#f0b232",
+                                borderRadius: 6,
+                                paddingVertical: 6,
+                                paddingHorizontal: 10,
+                                marginBottom: 10
+                            }}
+                        >
+                            <Text
+                                variant="text-xs/semibold"
+                                style={{ color: policy.autoReject ? "#ff7b7f" : "#f0b232", fontSize: 11 }}
+                            >
+                                {policy.autoAccept
+                                    ? "Auto-Accept is ON — Incoming requests accept automatically (Click to change)"
+                                    : "Auto-Reject is ON — Incoming requests decline automatically (Click to change)"}
+                            </Text>
+                        </Pressable>
+                    )}
+
+                    {/* Pending Incoming Request Banner */}
+                    {snap.pendingIncomingList.map(req => (
+                        <View
+                            key={req.reqId}
+                            style={{
+                                backgroundColor: "#2b2d31",
+                                borderWidth: 1,
+                                borderColor: "#5865f2",
+                                borderRadius: 6,
+                                paddingVertical: 8,
+                                paddingHorizontal: 10,
+                                marginBottom: 10,
+                                flexDirection: "row",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 8
+                            }}
+                        >
+                            <Text variant="text-xs/semibold" style={{ color: "#ffffff", fontSize: 11, flex: 1 }}>
+                                Incoming {MODE_COPY[req.mode].noun} from {req.fromName} (
+                                {Math.max(0, Math.ceil((req.expiresAt - now) / 1000))}s)
+                            </Text>
+                            <ExtButton
+                                variant="primary"
+                                text="Review"
+                                compact
+                                onPress={() => openIncomingSwapAlert(transport, req)}
+                            />
+                        </View>
+                    ))}
+
+                    {/* 3 Navigation Tabs */}
+                    <View
+                        style={{
+                            flexDirection: "row",
+                            gap: 6,
+                            backgroundColor: "#2b2d31",
+                            padding: 4,
+                            borderRadius: 6,
+                            marginBottom: 10
+                        }}
+                    >
+                        {(
+                            [
+                                { id: "one", label: "1-on-1" },
+                                { id: "online", label: onlineLoaded ? `Online (${otherOnlineUsers.length})` : "Online" },
+                                { id: "group", label: "Group Swap" }
+                            ] as const
+                        ).map(item => {
+                            const active = activeTab === item.id;
+                            return (
+                                <Pressable
+                                    key={item.id}
+                                    onPress={() => handleSelectTab(item.id)}
+                                    style={{
+                                        flex: 1,
+                                        borderRadius: 4,
+                                        paddingVertical: 6,
+                                        paddingHorizontal: 8,
+                                        backgroundColor: active ? "#5865f2" : "transparent",
+                                        alignItems: "center",
+                                        justifyContent: "center"
+                                    }}
+                                >
+                                    <Text
+                                        variant="text-xs/semibold"
+                                        numberOfLines={1}
+                                        style={{ color: active ? "#ffffff" : "#949ba4", fontSize: 11 }}
+                                    >
+                                        {item.label}
+                                    </Text>
+                                </Pressable>
+                            );
+                        })}
+                    </View>
+
+                    {/* Lock / Cooldown Banner */}
+                    {lockActive && lockRecord && (
+                        <View
+                            style={{
+                                backgroundColor: "#2b2d31",
+                                borderWidth: 1,
+                                borderColor: locked ? "#da373c" : "#f0b232",
+                                borderRadius: 6,
+                                padding: 10,
+                                marginBottom: 10
+                            }}
+                        >
+                            <Text variant="text-xs/bold" style={{ color: "#ffffff", fontSize: 12, marginBottom: 4 }}>
+                                {locked
+                                    ? `Timed Lockout Active — ${formatDurationPadded(lockRecord.lockedUntil - now)}`
+                                    : `Cooldown Active — ${formatDurationPadded(lockRecord.lockedUntil - now)}`}
+                            </Text>
+                            <Text
+                                variant="text-xs/normal"
+                                style={{ color: "#b5bac1", fontSize: 11, marginBottom: locked ? 8 : 0 }}
+                            >
+                                {locked
+                                    ? "Outgoing requests and Discord Switch Accounts are locked until the timer ends or you Force Stop."
+                                    : "Returned to your normal session. Outgoing requests stay disabled until the timer ends (you can still Accept/Decline incoming requests)."}
+                            </Text>
+                            {locked && (
+                                <ExtButton variant="danger" text="Force Stop" onPress={openForceStopModal} />
+                            )}
+                        </View>
+                    )}
+
+                    {/* Go Back Row */}
+                    {hasCustomTokens && !locked && (
+                        <View style={{ flexDirection: "row", gap: 8, marginBottom: 10 }}>
+                            <ExtButton
+                                variant="secondary"
+                                text="Back (Previous)"
+                                grow
+                                paddingVertical={9}
+                                fontSize={12}
+                                onPress={() => void handleGoBack("previous")}
+                            />
+                            <ExtButton
+                                variant="secondary"
+                                text="Back (Original)"
+                                grow
+                                paddingVertical={9}
+                                fontSize={12}
+                                onPress={() => void handleGoBack("original")}
+                            />
+                        </View>
+                    )}
+
+                    {/* Timed Lockout Selector */}
+                    {showTimerSection && (
+                        <View style={{ backgroundColor: "#2b2d31", borderRadius: 6, paddingVertical: 8, paddingHorizontal: 10, marginBottom: 10 }}>
+                            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                                <Text variant="text-xs/normal" style={{ color: "#b5bac1", fontSize: 11 }}>
+                                    Timed Lockout
+                                </Text>
+                                <Pressable
+                                    onPress={() => setTimerPickerOpen(v => !v)}
+                                    style={{
+                                        backgroundColor: "#1e1f22",
+                                        borderWidth: 1,
+                                        borderColor: "#3f4147",
+                                        borderRadius: 4,
+                                        paddingVertical: 4,
+                                        paddingHorizontal: 8,
+                                        minWidth: 145,
+                                        flexDirection: "row",
+                                        alignItems: "center",
+                                        justifyContent: "space-between"
+                                    }}
+                                >
+                                    <Text variant="text-xs/normal" style={{ color: "#dbdee1", fontSize: 11 }}>
+                                        {selectedTimerLabel}
+                                    </Text>
+                                    <Text variant="text-xs/normal" style={{ color: "#949ba4", fontSize: 10, marginLeft: 6 }}>
+                                        {timerPickerOpen ? "▲" : "▼"}
+                                    </Text>
+                                </Pressable>
+                            </View>
+
+                            {timerPickerOpen && (
+                                <View
+                                    style={{
+                                        marginTop: 8,
+                                        backgroundColor: "#1e1f22",
+                                        borderWidth: 1,
+                                        borderColor: "#3f4147",
+                                        borderRadius: 4,
+                                        overflow: "hidden"
+                                    }}
+                                >
+                                    {LOCK_SELECT_OPTIONS.map(opt => {
+                                        const selected = opt.value === lockSelectVal;
+                                        return (
+                                            <Pressable
+                                                key={opt.value}
+                                                onPress={() => {
+                                                    setLockSelectVal(opt.value);
+                                                    setTimerPickerOpen(false);
+                                                }}
+                                                style={{
+                                                    paddingVertical: 7,
+                                                    paddingHorizontal: 10,
+                                                    backgroundColor: selected ? "#5865f2" : "transparent"
+                                                }}
+                                            >
+                                                <Text
+                                                    variant="text-xs/normal"
+                                                    style={{ color: selected ? "#ffffff" : "#dbdee1", fontSize: 11 }}
+                                                >
+                                                    {opt.label}
+                                                </Text>
+                                            </Pressable>
+                                        );
+                                    })}
+                                </View>
+                            )}
+
+                            {lockSelectVal === "custom" && (
+                                <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, marginTop: 8 }}>
+                                    <Text variant="text-xs/normal" style={{ color: "#b5bac1", fontSize: 11 }}>
+                                        Minutes (1-1440)
+                                    </Text>
+                                    <View style={{ width: 110 }}>
+                                        <TextInput
+                                            placeholder="10"
+                                            value={customMinutes}
+                                            onChange={v => setCustomMinutes(v.replace(/[^0-9]/g, ""))}
+                                        />
+                                    </View>
+                                </View>
+                            )}
+                        </View>
+                    )}
+
+                    {/* Panel 1: 1-on-1 */}
+                    {activeTab === "one" && (
+                        <View>
+                            <View style={{ backgroundColor: "#2b2d31", paddingVertical: 8, paddingHorizontal: 10, borderRadius: 6, marginBottom: 10 }}>
+                                <Text variant="text-xs/normal" style={{ color: "#949ba4", fontSize: 11 }}>
+                                    {targetBoxText}
+                                </Text>
+                            </View>
+
+                            {snap.outgoingRequest ? (
+                                <View style={{ backgroundColor: "#2b2d31", borderWidth: 1, borderColor: "#5865f2", borderRadius: 6, padding: 10, gap: 8 }}>
+                                    <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                                        <Text variant="text-xs/semibold" style={{ color: "#ffffff", fontSize: 12 }}>
+                                            Waiting for {snap.outgoingRequest.targetName}...
+                                        </Text>
+                                        <Text variant="text-xs/normal" style={{ color: "#949ba4", fontSize: 11 }}>
+                                            {Math.max(0, Math.ceil((snap.outgoingRequest.expiresAt - now) / 1000))}s
+                                        </Text>
+                                    </View>
+                                    <ExtButton
+                                        variant="danger"
+                                        text="Cancel Request"
+                                        onPress={() => transport.cancelOutgoingRequest()}
+                                    />
+                                </View>
+                            ) : (
+                                <View style={{ gap: 8 }}>
+                                    <ExtButton
+                                        variant="primary"
+                                        text="Request Swap"
+                                        disabled={actionDisabled}
+                                        onPress={() => openRequestConfirmModal("swap")}
+                                    />
+                                    <View style={{ flexDirection: "row", gap: 8 }}>
+                                        <ExtButton
+                                            variant="possessReq"
+                                            text="Request Possess"
+                                            grow
+                                            disabled={actionDisabled}
+                                            paddingVertical={9}
+                                            fontSize={12}
+                                            onPress={() => openRequestConfirmModal("possess")}
+                                        />
+                                        <ExtButton
+                                            variant="possessInv"
+                                            text="Invite Possess"
+                                            grow
+                                            disabled={actionDisabled}
+                                            paddingVertical={9}
+                                            fontSize={12}
+                                            onPress={() => openRequestConfirmModal("possess_invite")}
+                                        />
+                                    </View>
+                                </View>
+                            )}
+                        </View>
+                    )}
+
+                    {/* Panel 2: Online Users */}
+                    {activeTab === "online" && (
+                        <View>
+                            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, marginBottom: 8 }}>
                                 <View style={{ flex: 1 }}>
                                     <TextInput
-                                        placeholder="Search DisplayName, username, or ID..."
+                                        placeholder="Search name or User ID..."
                                         value={onlineSearch}
                                         clearable
                                         onClear={() => setOnlineSearch("")}
                                         onChange={setOnlineSearch}
                                     />
                                 </View>
-                                <Button
-                                    size="sm"
+                                <ExtButton
                                     variant="secondary"
-                                    text="Refresh"
-                                    onPress={() => void refreshOnlineDirectory()}
+                                    text="↻"
+                                    compact
+                                    disabled={refreshingOnline}
+                                    onPress={() => void refreshOnlineDirectory(false)}
                                 />
                             </View>
 
-                            {onlineError ? (
-                                <Text variant="text-sm/normal" style={{ color: "#f23f43" }}>
-                                    {onlineError}
-                                </Text>
-                            ) : filteredOnlineUsers.length === 0 ? (
-                                <Text variant="text-sm/normal" style={{ color: "#949ba4" }}>
-                                    {otherOnlineUsers.length === 0
-                                        ? "No other users are currently online on this Worker."
-                                        : "No online users match your search."}
-                                </Text>
-                            ) : (
-                                <Stack spacing={8}>
-                                    <Text variant="eyebrow" style={{ color: "#b5bac1" }}>
-                                        Connected Users ({filteredOnlineUsers.length})
+                            <View style={{ backgroundColor: "#2b2d31", borderRadius: 6, padding: 6, gap: 6 }}>
+                                {onlineError ? (
+                                    <Text variant="text-xs/normal" style={{ color: "#ff7b7f", fontSize: 11, textAlign: "center", padding: 12 }}>
+                                        {onlineError}
                                     </Text>
-                                    {filteredOnlineUsers.map(u => (
-                                        <View
-                                            key={u.userId}
-                                            style={{
-                                                flexDirection: "row",
-                                                alignItems: "center",
-                                                justifyContent: "space-between",
-                                                backgroundColor: "#1a1b1e",
-                                                borderRadius: 10,
-                                                padding: 10,
-                                                borderWidth: 1,
-                                                borderColor: "#2e3035",
-                                                gap: 8
-                                            }}
-                                        >
-                                            <View style={{ flex: 1 }}>
-                                                <Text variant="text-sm/semibold" numberOfLines={1} style={{ color: "#ffffff" }}>
-                                                    {u.name || "Discord User"}
-                                                </Text>
-                                                <Text variant="text-xs/normal" numberOfLines={1} style={{ color: "#949ba4" }}>
-                                                    {u.userId}
-                                                </Text>
+                                ) : !onlineLoaded ? (
+                                    <Text variant="text-xs/normal" style={{ color: "#949ba4", fontSize: 11, textAlign: "center", padding: 12 }}>
+                                        Loading online users...
+                                    </Text>
+                                ) : filteredOnlineUsers.length === 0 ? (
+                                    <Text variant="text-xs/normal" style={{ color: "#949ba4", fontSize: 11, textAlign: "center", padding: 12 }}>
+                                        {otherOnlineUsers.length === 0
+                                            ? "No other users are online right now."
+                                            : "No online users match your search."}
+                                    </Text>
+                                ) : (
+                                    filteredOnlineUsers.map(u => {
+                                        const isOpening = openingDmUserId === u.userId;
+                                        return (
+                                            <View
+                                                key={u.userId}
+                                                style={{
+                                                    flexDirection: "row",
+                                                    alignItems: "center",
+                                                    justifyContent: "space-between",
+                                                    gap: 8,
+                                                    backgroundColor: "#1e1f22",
+                                                    borderWidth: 1,
+                                                    borderColor: "#3f4147",
+                                                    borderRadius: 6,
+                                                    paddingVertical: 7,
+                                                    paddingHorizontal: 8
+                                                }}
+                                            >
+                                                <View style={{ flex: 1 }}>
+                                                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                                                        <View
+                                                            style={{
+                                                                width: 7,
+                                                                height: 7,
+                                                                borderRadius: 4,
+                                                                backgroundColor: "#23a55a"
+                                                            }}
+                                                        />
+                                                        <Text variant="text-xs/semibold" numberOfLines={1} style={{ color: "#ffffff", fontSize: 12, flex: 1 }}>
+                                                            {u.name || "Discord User"}
+                                                        </Text>
+                                                    </View>
+                                                    <Text variant="text-xs/normal" numberOfLines={1} style={{ color: "#949ba4", fontSize: 10, marginTop: 2 }}>
+                                                        {u.userId}
+                                                    </Text>
+                                                </View>
+                                                <ExtButton
+                                                    variant="primary"
+                                                    text={isOpening ? "Opening..." : "Open DM"}
+                                                    compact
+                                                    disabled={Boolean(openingDmUserId)}
+                                                    onPress={() => void handleOpenDmFromOnline(u)}
+                                                />
                                             </View>
-                                            <Button
-                                                size="sm"
-                                                variant="primary"
-                                                text={openingDmUserId === u.userId ? "Opening..." : "Open DM"}
-                                                disabled={Boolean(openingDmUserId)}
-                                                onPress={() => void handleOpenDmFromOnline(u)}
-                                            />
-                                        </View>
-                                    ))}
-                                </Stack>
-                            )}
-                        </SectionCard>
-                    </Stack>
-                )}
+                                        );
+                                    })
+                                )}
+                            </View>
 
-                {/* Group Tab */}
-                {tab === "group" &&
-                    (snap.groupState.roomCode ? (
-                        <Stack spacing={12}>
-                            <SectionCard>
-                                <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-                                    <View>
-                                        <Text variant="eyebrow" style={{ color: "#949ba4" }}>
-                                            Room Code
-                                        </Text>
-                                        <Text variant="heading-lg/bold" style={{ color: "#ffffff" }}>
+                            <Text variant="text-xs/normal" style={{ color: "#949ba4", fontSize: 11, marginTop: 6 }}>
+                                {myUserId && snap.inboxConnected
+                                    ? `You are visible online as ${myName || myUserId}.`
+                                    : myUserId
+                                      ? "Inbox disconnected. Check connection or Worker URL."
+                                      : "Open a logged-in Discord session to appear in the online list."}
+                            </Text>
+                        </View>
+                    )}
+
+                    {/* Panel 3: Group Swap */}
+                    {activeTab === "group" &&
+                        (!snap.groupState.connected ? (
+                            <View>
+                                <ExtButton
+                                    variant="primary"
+                                    text="Create Group Room"
+                                    disabled={lockActive || !myUserId || busyAction}
+                                    onPress={() => void handleCreateRoom()}
+                                />
+                                <View style={{ flexDirection: "row", alignItems: "center", gap: 6, marginTop: 8 }}>
+                                    <View style={{ flex: 1 }}>
+                                        <TextInput
+                                            placeholder="Room code (e.g. A7K9M2)"
+                                            value={joinCodeInput}
+                                            clearable
+                                            onClear={() => setJoinCodeInput("")}
+                                            onChange={v => setJoinCodeInput(v.toUpperCase())}
+                                        />
+                                    </View>
+                                    <ExtButton
+                                        variant="secondary"
+                                        text="Join"
+                                        compact
+                                        disabled={lockActive || !myUserId || busyAction}
+                                        onPress={() => void handleJoinRoom()}
+                                    />
+                                </View>
+                                <Text variant="text-xs/normal" style={{ color: "#949ba4", fontSize: 11, marginTop: 6 }}>
+                                    Joining a room lets the host randomly swap Discord sessions among all members in the room.
+                                </Text>
+                            </View>
+                        ) : (
+                            <View>
+                                <View
+                                    style={{
+                                        flexDirection: "row",
+                                        alignItems: "center",
+                                        justifyContent: "space-between",
+                                        backgroundColor: "#2b2d31",
+                                        borderRadius: 6,
+                                        paddingVertical: 8,
+                                        paddingHorizontal: 10,
+                                        marginBottom: 8
+                                    }}
+                                >
+                                    <Text variant="text-xs/semibold" style={{ color: "#dbdee1", fontSize: 12 }}>
+                                        Room:{" "}
+                                        <Text variant="text-xs/bold" style={{ color: "#ffffff", letterSpacing: 0.8 }}>
                                             {snap.groupState.roomCode}
                                         </Text>
-                                    </View>
-                                    <Stack direction="horizontal" spacing={8}>
-                                        <Button size="sm" variant="secondary" text="Copy" onPress={handleCopyRoomCode} />
-                                        <Button
-                                            size="sm"
-                                            variant="destructive"
-                                            text="Leave"
-                                            onPress={() => transport.leaveGroupRoom()}
-                                        />
-                                    </Stack>
+                                    </Text>
+                                    <ExtButton
+                                        variant="secondary"
+                                        text="Copy"
+                                        compact
+                                        onPress={() => {
+                                            const code = snap.groupState.roomCode;
+                                            if (!code) return;
+                                            try {
+                                                Clipboard.setString(code);
+                                                showStatus(`Copied room code ${code}.`, "success");
+                                            } catch {
+                                                showStatus(`Room code: ${code}`, "info");
+                                            }
+                                        }}
+                                    />
                                 </View>
 
-                                <View style={{ height: 1, backgroundColor: "#313338" }} />
-
-                                <Text variant="eyebrow" style={{ color: "#b5bac1" }}>
-                                    Members ({snap.groupState.members.length})
-                                </Text>
-                                <Stack spacing={6}>
-                                    {snap.groupState.members.map(m => (
-                                        <View
-                                            key={m.userId}
-                                            style={{
-                                                flexDirection: "row",
-                                                alignItems: "center",
-                                                justifyContent: "space-between",
-                                                backgroundColor: "#1a1b1e",
-                                                borderRadius: 8,
-                                                paddingHorizontal: 10,
-                                                paddingVertical: 8
-                                            }}
-                                        >
-                                            <Text variant="text-sm/semibold" style={{ color: "#f2f3f5" }}>
-                                                {m.name}
-                                            </Text>
-                                            <View style={{ flexDirection: "row", gap: 6 }}>
-                                                {m.isHost && <StatusPill text="Host" tone="blurple" />}
-                                                {m.userId === identity.userId && <StatusPill text="You" tone="green" />}
+                                <View style={{ backgroundColor: "#2b2d31", borderRadius: 6, paddingVertical: 8, paddingHorizontal: 10, marginBottom: 10 }}>
+                                    <Text variant="text-xs/semibold" style={{ color: "#949ba4", fontSize: 11, marginBottom: 6 }}>
+                                        Members ({snap.groupState.members.length})
+                                    </Text>
+                                    {snap.groupState.members.map(m => {
+                                        const tags: string[] = [];
+                                        if (m.isHost) tags.push("Host");
+                                        if (myUserId && String(m.userId) === String(myUserId)) tags.push("You");
+                                        return (
+                                            <View
+                                                key={m.userId}
+                                                style={{
+                                                    flexDirection: "row",
+                                                    alignItems: "center",
+                                                    justifyContent: "space-between",
+                                                    paddingVertical: 2,
+                                                    gap: 6
+                                                }}
+                                            >
+                                                <Text variant="text-xs/normal" style={{ color: "#dbdee1", fontSize: 12 }}>
+                                                    {m.name || "Discord User"}
+                                                </Text>
+                                                <Text variant="text-xs/normal" style={{ color: "#949ba4", fontSize: 10 }}>
+                                                    {tags.join(" • ")}
+                                                </Text>
                                             </View>
-                                        </View>
-                                    ))}
-                                </Stack>
-                            </SectionCard>
+                                        );
+                                    })}
+                                </View>
 
-                            {snap.groupState.isHost && (
-                                <Button
-                                    variant="primary"
-                                    text="Start Group Swap"
-                                    disabled={busyAction || locked || cooldown || snap.groupState.members.length < 2}
-                                    onPress={() => void handleStartGroup()}
-                                />
-                            )}
-                        </Stack>
-                    ) : (
-                        <SectionCard>
-                            <Text variant="eyebrow" style={{ color: "#ffffff" }}>
-                                Group Swap Room
-                            </Text>
-                            <Text variant="text-xs/normal" style={{ color: "#949ba4" }}>
-                                Create a room or join with a code to randomly swap Discord accounts among 2+ users.
-                            </Text>
-                            <Button
-                                variant="primary"
-                                text="Create Room"
-                                disabled={busyAction || locked || cooldown}
-                                onPress={() => void handleCreateRoom()}
-                            />
-                            <View style={{ height: 1, backgroundColor: "#313338", marginVertical: 2 }} />
-                            <TextInput
-                                label="Join Existing Room"
-                                placeholder="Room code (e.g. K7M9X4)"
-                                value={joinCodeInput}
-                                clearable
-                                onClear={() => setJoinCodeInput("")}
-                                onChange={setJoinCodeInput}
-                            />
-                            <Button
-                                variant="secondary"
-                                text="Join Room"
-                                disabled={busyAction || locked || cooldown || joinCodeInput.trim().length < 3}
-                                onPress={() => void handleJoinRoom()}
-                            />
-                        </SectionCard>
-                    ))}
-
-                {/* Settings Tab */}
-                {tab === "settings" && (
-                    <Stack spacing={12}>
-                        <SectionCard>
-                            <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-                                <Text variant="eyebrow" style={{ color: "#ffffff" }}>
-                                    Server Connection
-                                </Text>
-                                <StatusPill
-                                    text={isCustomWorkerUrl ? "Custom URL" : "Default"}
-                                    tone={isCustomWorkerUrl ? "blurple" : "muted"}
-                                />
-                            </View>
-                            <TextInput
-                                label="Relay Worker URL (wss:// or https://)"
-                                value={workerInput}
-                                placeholder={DEFAULT_WORKER_URL}
-                                onChange={setWorkerInput}
-                            />
-                            <Stack direction="horizontal" spacing={8}>
-                                <Button
-                                    grow
-                                    size="sm"
-                                    variant="primary"
-                                    text="Save URL"
-                                    onPress={() => void handleSaveWorkerUrl()}
-                                />
-                                <Button
-                                    grow
-                                    size="sm"
-                                    variant="secondary"
-                                    text="Reset Default"
-                                    onPress={() => void handleResetWorkerUrl()}
-                                />
-                            </Stack>
-                        </SectionCard>
-
-                        <SectionCard>
-                            <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-                                <Text variant="eyebrow" style={{ color: "#ffffff" }}>
-                                    Multi-Device Sync
-                                </Text>
-                                <StatusPill
-                                    text={
-                                        snap.syncState.paired
-                                            ? snap.syncState.connected
-                                                ? `Synced (${snap.syncState.deviceCount})`
-                                                : "Reconnecting..."
-                                            : "Not Linked"
-                                    }
-                                    tone={
-                                        snap.syncState.paired
-                                            ? snap.syncState.connected
-                                                ? "green"
-                                                : "amber"
-                                            : "muted"
-                                    }
-                                />
-                            </View>
-
-                            <Text variant="text-xs/normal" style={{ color: "#949ba4" }}>
-                                Pair Browser, Vencord Desktop, and Valenced Mobile with one Sync Code. Switching account via Discord Account Switcher outside Swap automatically disconnects Sync.
-                            </Text>
-
-                            {!snap.syncState.paired ? (
-                                <Stack spacing={8}>
-                                    <Button
-                                        variant="primary"
-                                        text={syncBusy ? "Working..." : "Generate Sync Code"}
-                                        disabled={syncBusy}
-                                        onPress={() => void handleCreateSyncCode()}
-                                    />
-                                    <View style={{ height: 1, backgroundColor: "#313338", marginVertical: 2 }} />
-                                    <TextInput
-                                        label="Join Existing Sync Code"
-                                        placeholder="K7M9-X4P2-Q8WN"
-                                        value={syncJoinInput}
-                                        clearable
-                                        onClear={() => setSyncJoinInput("")}
-                                        onChange={setSyncJoinInput}
-                                    />
-                                    <Button
+                                <View style={{ gap: 8 }}>
+                                    {snap.groupState.isHost ? (
+                                        <ExtButton
+                                            variant="primary"
+                                            text="Start Random Swap"
+                                            disabled={lockActive || busyAction || snap.groupState.members.length < 2}
+                                            onPress={openGroupStartModal}
+                                        />
+                                    ) : (
+                                        <Text variant="text-xs/normal" style={{ color: "#949ba4", fontSize: 11 }}>
+                                            Waiting for host to start random swap...
+                                        </Text>
+                                    )}
+                                    <ExtButton
                                         variant="secondary"
-                                        text="Join Sync Code"
-                                        disabled={syncBusy || !syncJoinInput.trim()}
-                                        onPress={() => void handleJoinSyncCode()}
-                                    />
-                                </Stack>
-                            ) : (
-                                <Stack spacing={8}>
-                                    <View
-                                        style={{
-                                            backgroundColor: "#1a1b1e",
-                                            borderRadius: 10,
-                                            padding: 12,
-                                            borderWidth: 1,
-                                            borderColor: "#2e3035",
-                                            gap: 4
+                                        text="Leave Room"
+                                        onPress={() => {
+                                            transport.leaveGroupRoom();
+                                            showStatus("Left the group room.", "info");
                                         }}
-                                    >
-                                        <Text variant="eyebrow" style={{ color: "#949ba4" }}>
-                                            Active Sync Code
-                                        </Text>
-                                        <Text variant="heading-md/bold" style={{ color: "#ffffff" }}>
-                                            {snap.syncState.code}
-                                        </Text>
-                                        {snap.syncState.devices.length > 0 && (
-                                            <Text variant="text-xs/normal" style={{ color: "#b5bac1" }}>
-                                                Devices: {snap.syncState.devices.map(d => d.label).join(", ")}
-                                            </Text>
-                                        )}
-                                        <Text variant="text-xs/normal" style={{ color: "#f0b232" }}>
-                                            Tip: Avoid active simultaneous swaps across Desktop Browser & Mobile, as Discord may force-logout cross-platform tokens.
-                                        </Text>
-                                    </View>
-                                    <Stack direction="horizontal" spacing={8}>
-                                        <Button
-                                            grow
-                                            size="sm"
-                                            variant="secondary"
-                                            text="Copy Code"
-                                            onPress={handleCopySyncCode}
-                                        />
-                                        <Button
-                                            grow
-                                            size="sm"
-                                            variant="secondary"
-                                            text="Disconnect"
-                                            disabled={syncBusy}
-                                            onPress={() => void handleDisconnectSync(false)}
-                                        />
-                                    </Stack>
-                                    <Button
-                                        size="sm"
-                                        variant="destructive"
-                                        text="Revoke Code"
-                                        disabled={syncBusy}
-                                        onPress={() => void handleDisconnectSync(true)}
                                     />
-                                </Stack>
-                            )}
-                        </SectionCard>
+                                </View>
+                            </View>
+                        ))}
 
-                        <TableRowGroup title="Requests Policy">
-                            <TableSwitchRow
-                                label="Auto-Accept Requests"
-                                subLabel="Automatically accept incoming Swap/Possess requests."
-                                value={policy.autoAccept}
-                                onValueChange={checked => {
-                                    if (checked) {
-                                        handleConfirmAutoAcceptAlert();
-                                    } else {
-                                        void setIncomingPolicy({ autoAccept: false }).then(() => {
-                                            transport.emitChange();
-                                            showToast("Auto-Accept disabled.", "message");
-                                        });
-                                    }
+                    {/* Status Message Banner matching extension #statusMsg */}
+                    {statusState && (
+                        <View style={{ marginTop: 10, padding: 8, borderRadius: 6, backgroundColor: "#2b2d31" }}>
+                            <Text
+                                variant="text-xs/normal"
+                                style={{
+                                    fontSize: 11,
+                                    color:
+                                        statusState.variant === "success"
+                                            ? "#57f287"
+                                            : statusState.variant === "error"
+                                              ? "#ff7b7f"
+                                              : "#dbdee1"
                                 }}
-                            />
-                            <TableSwitchRow
-                                label="Auto-Reject Requests"
-                                subLabel="Automatically decline all incoming requests."
-                                value={policy.autoReject}
-                                onValueChange={checked => {
-                                    void setIncomingPolicy({
-                                        autoReject: checked,
-                                        autoAccept: checked ? false : policy.autoAccept
-                                    }).then(() => {
-                                        transport.emitChange();
-                                        showToast(checked ? "Auto-Reject enabled." : "Auto-Reject disabled.", "message");
-                                    });
-                                }}
-                            />
-                        </TableRowGroup>
-                    </Stack>
-                )}
-            </Stack>
+                            >
+                                {statusState.text}
+                            </Text>
+                        </View>
+                    )}
+                </View>
+            )}
         </ScrollView>
     );
 }
