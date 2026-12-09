@@ -5,6 +5,7 @@ import type { JsonStorage } from "@valenced/json-storage";
 import { lookupModule, lookupModules } from "@valenced/modules/finders";
 import { withProps } from "@valenced/modules/finders/filters";
 import { SettingListRenderer } from "@valenced/discord/modules/settings/renderer";
+import { isSettingsModulesLoaded, onSettingsModulesLoaded } from "@valenced/discord/modules/settings";
 import { reloadApp } from "@valenced/modules/native/app";
 import { instead } from "@valenced/patcher";
 import {
@@ -724,8 +725,15 @@ function patchNativeSettingsList(component: unknown): void {
 export function installProtectionHooks(): void {
     removeProtectionHooks();
 
-    patchNativeSettingsList(SettingListRenderer?.SettingsList);
-    patchNativeSettingsList(SettingListRenderer?.SearchableSettingsList);
+    const patchSettingsLists = () => {
+        patchNativeSettingsList(SettingListRenderer?.SettingsList);
+        patchNativeSettingsList(SettingListRenderer?.SearchableSettingsList);
+    };
+    if (isSettingsModulesLoaded()) {
+        patchSettingsLists();
+    } else {
+        protectionCleanups.push(onSettingsModulesLoaded(patchSettingsLists));
+    }
 
     if (typeof document !== "undefined") {
         const style = document.createElement("style");
