@@ -52,8 +52,8 @@
         },
         "3.2.6": {
           "url": "https://raminelab.github.io/dswap-plugin/pool/com.discordswap.valenced@3.2.6.zip",
-          "sha256": "284bdeff90da8a6324fa618a9683f4594eaa7dce6f0636f6c0a3364d8e50ea8e",
-          "size": 23875,
+          "sha256": "d20d5487d4505edb9688c280354ec164d348bdb7f65467c3d990f8f99f338d72",
+          "size": 23920,
           "dependencies": {
             "valenced.api": {
               "version": ">=1 <2"
