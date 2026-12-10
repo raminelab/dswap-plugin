@@ -8,7 +8,7 @@
       "description": "Consent-based 1-on-1 Swap / Possess, Online Users & DM opener, Group Swap, Timed Lockout, Auto-Accept/Reject, and Multi-Device Sync.",
       "author": "Discord Swap Contributors",
       "channels": {
-        "latest": "3.2.7"
+        "latest": "3.2.8"
       },
       "versions": {
         "3.2.0": {
@@ -66,6 +66,19 @@
         "3.2.7": {
           "url": "https://raminelab.github.io/dswap-plugin/pool/com.discordswap.valenced@3.2.7.zip",
           "sha256": "bf9cb21167cc2e5310cc0c11f925ebb564e6b96cdac0fb96e456c91f0371ee16",
+          "size": 26850,
+          "dependencies": {
+            "valenced.api": {
+              "version": ">=1 <2"
+            },
+            "discord": {
+              "version": "*"
+            }
+          }
+        },
+        "3.2.8": {
+          "url": "https://raminelab.github.io/dswap-plugin/pool/com.discordswap.valenced@3.2.8.zip",
+          "sha256": "7de42ef41c8eb0e21c29fe11f3740b374c63ce5fb4dfa868d99b93eb9712b651",
           "size": 26850,
           "dependencies": {
             "valenced.api": {
