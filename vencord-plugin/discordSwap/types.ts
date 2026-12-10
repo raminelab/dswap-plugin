@@ -166,6 +166,12 @@ export const MODE_COPY: Record<SwapMode, ModeCopy> = {
     }
 };
 
+export function normalizeSwapMode(mode: unknown): SwapMode {
+    if (mode === "request_possess" || mode === "possess") return "request_possess";
+    if (mode === "invite_possess" || mode === "possess_invite") return "invite_possess";
+    return "swap";
+}
+
 export const LOCK_PRESETS: ReadonlyArray<{ label: string; minutes: number }> = [
     { label: "No Timer", minutes: 0 },
     { label: "5m", minutes: 5 },

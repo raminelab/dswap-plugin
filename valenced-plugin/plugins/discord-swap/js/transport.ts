@@ -41,7 +41,9 @@ import {
     type SwapStatusBanner,
     type SyncDevice,
     type SyncPayloadState,
-    type SyncPublicState
+    type SyncPublicState,
+    normalizeSwapMode,
+    toWireSwapMode
 } from "./types";
 
 type ChangeListener = () => void;
@@ -315,8 +317,7 @@ export class ValencedSwapTransport {
             const reqId = String(data.reqId || "");
             const fromUserId = String(data.fromUserId || "");
             const fromName = String(data.fromName || "Someone");
-            const mode: SwapMode =
-                data.mode === "possess" || data.mode === "possess_invite" ? data.mode : "swap";
+            const mode = normalizeSwapMode(data.mode);
             const lockMinutes = clampLockMinutes(data.lockMinutes);
 
             if (!reqId) return;
@@ -411,10 +412,7 @@ export class ValencedSwapTransport {
             }
 
             const fromName = String(data.fromName || pending?.req.fromName || "Partner");
-            const mode: SwapMode =
-                data.mode === "possess" || data.mode === "possess_invite"
-                    ? data.mode
-                    : pending?.req.mode || "swap";
+            const mode = data.mode != null ? normalizeSwapMode(data.mode) : pending?.req.mode || "swap";
             const lockMinutes = clampLockMinutes(data.lockMinutes ?? pending?.req.lockMinutes);
 
             if (mode === "possess") {
@@ -646,7 +644,7 @@ export class ValencedSwapTransport {
                     reqId,
                     fromUserId: myUserId,
                     fromName: myName,
-                    mode: params.mode,
+                    mode: toWireSwapMode(params.mode),
                     lockMinutes: safeLockMinutes
                 })
             );

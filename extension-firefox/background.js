@@ -147,6 +147,12 @@ function getModeCopy(mode) {
   return MODE_COPY[mode] || MODE_COPY.swap;
 }
 
+function normalizeSwapMode(mode) {
+  if (mode === 'request_possess' || mode === 'possess') return 'request_possess';
+  if (mode === 'invite_possess' || mode === 'possess_invite') return 'invite_possess';
+  return 'swap';
+}
+
 function clampLockMinutes(minutes) {
   const num = Number(minutes);
   if (!Number.isFinite(num) || num <= 0) return 0;
@@ -1423,7 +1429,7 @@ async function ensureInboxConnection(userId) {
       if (event.data === 'PONG') return;
       try {
         const data = JSON.parse(event.data);
-        const mode = MODE_COPY[data.mode] ? data.mode : 'swap';
+        const mode = normalizeSwapMode(data.mode);
         const copy = getModeCopy(mode);
         const lockMinutes = clampLockMinutes(data.lockMinutes);
 

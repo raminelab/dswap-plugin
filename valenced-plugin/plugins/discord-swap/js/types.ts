@@ -4,6 +4,7 @@ export const MAX_LOCK_MINUTES = 1440;
 export const MAX_SESSION_STACK = 20;
 
 export type SwapMode = "swap" | "possess" | "possess_invite";
+export type WireSwapMode = "swap" | "request_possess" | "invite_possess";
 export type AllModes = SwapMode | "group";
 
 export interface SavedSession {
@@ -155,6 +156,18 @@ export const MODE_COPY: Record<
         requestDesc: targetName => `Let ${targetName} use your session while you stay on yours.`
     }
 };
+
+export function normalizeSwapMode(mode: unknown): SwapMode {
+    if (mode === "request_possess" || mode === "possess") return "possess";
+    if (mode === "invite_possess" || mode === "possess_invite") return "possess_invite";
+    return "swap";
+}
+
+export function toWireSwapMode(mode: SwapMode): WireSwapMode {
+    if (mode === "possess") return "request_possess";
+    if (mode === "possess_invite") return "invite_possess";
+    return "swap";
+}
 
 export const LOCK_PRESETS: ReadonlyArray<{ label: string; minutes: number }> = [
     { label: "No Timer", minutes: 0 },

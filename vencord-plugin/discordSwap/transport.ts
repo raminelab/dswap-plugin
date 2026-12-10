@@ -35,6 +35,7 @@ import {
     type GroupRoomState,
     type IncomingSwapRequest,
     MODE_COPY,
+    normalizeSwapMode,
     type NativeWsEvent,
     type OnlineDirectoryUser,
     type OutgoingSwapRequest,
@@ -520,8 +521,7 @@ export class SwapTransportManager {
 
         const type = typeof data.type === "string" ? data.type : "";
         const reqId = typeof data.reqId === "string" ? data.reqId : "";
-        const mode: SwapMode =
-            data.mode === "request_possess" || data.mode === "invite_possess" ? data.mode : "swap";
+        const mode: SwapMode = normalizeSwapMode(data.mode);
         const copy = MODE_COPY[mode];
         const lockMinutes = clampLockMinutes(data.lockMinutes);
 
