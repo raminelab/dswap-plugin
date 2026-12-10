@@ -6,6 +6,8 @@ import {
     getActiveToken,
     getIncomingPolicy,
     getLockRecord,
+    getPossessMemberSession,
+    getPossessOwnerSession,
     getSessionStack,
     getSyncConfig,
     getSyncDeviceId,
@@ -17,6 +19,9 @@ import {
     isSessionLocked,
     setExactTimedLockout,
     setSyncConfig,
+    savePossessMemberSession,
+    savePossessOwnerSession,
+    clearPossessMemberSessions,
     showToast,
     startTimedLockout,
     switchIntoToken
@@ -40,6 +45,8 @@ import {
     type SwapMode,
     type SwapStatusBanner,
     type SyncDevice,
+    type PossessOwnerSession,
+    type PossessPublicState,
     type SyncPayloadState,
     type SyncPublicState,
     normalizeSwapMode,
@@ -88,6 +95,19 @@ export class ValencedSwapTransport {
     private syncDelaySeq = 0;
     private scheduledSyncRev = 0;
 
+    private possessWs: WebSocket | null = null;
+    private possessPingTimer: ReturnType<typeof setInterval> | null = null;
+    private possessReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    private possessConnectionKey: string | null = null;
+    private initializedPossessRooms = new Set<string>();
+    private possessInitPromises = new Map<string, Promise<void>>();
+    private possessState: PossessPublicState = {
+        isOwner: false,
+        isParticipant: false,
+        connected: false,
+        count: 0
+    };
+
     private banner: SwapStatusBanner | null = null;
 
     subscribe(listener: ChangeListener): () => void {
@@ -130,6 +150,7 @@ export class ValencedSwapTransport {
             pendingIncomingList: Array.from(this.pendingIncoming.values()).map(v => v.req),
             groupState: this.groupState,
             syncState: this.buildPublicSyncState(),
+            possessState: this.possessState,
             banner: this.banner
         };
     }
@@ -171,6 +192,7 @@ export class ValencedSwapTransport {
         this.running = true;
         this.ensureInboxConnected();
         this.ensureSyncConnected();
+        void this.ensurePossessConnected().catch(err => console.warn("[DiscordSwap] Possess connection failed:", err));
     }
 
     stop(): void {
@@ -179,6 +201,15 @@ export class ValencedSwapTransport {
         this.clearInboxTimers();
         this.clearGroupPing();
         this.clearSyncTimers();
+        this.clearPossessTimers();
+        if (this.possessWs) {
+            try {
+                this.possessWs.close();
+            } catch {}
+            this.possessWs = null;
+        }
+        this.possessConnectionKey = null;
+        this.possessState = { isOwner: false, isParticipant: false, connected: false, count: 0 };
         this.clearOutgoingState(false);
 
         for (const entry of this.pendingIncoming.values()) {
@@ -319,6 +350,13 @@ export class ValencedSwapTransport {
             const fromName = String(data.fromName || "Someone");
             const mode = normalizeSwapMode(data.mode);
             const lockMinutes = clampLockMinutes(data.lockMinutes);
+            const possessSession =
+                typeof data.possessSession?.roomId === "string" &&
+                /^[a-f0-9]{64}$/i.test(data.possessSession.roomId) &&
+                typeof data.possessSession?.secret === "string" &&
+                /^[a-f0-9]{64}$/i.test(data.possessSession.secret)
+                    ? { roomId: data.possessSession.roomId, secret: data.possessSession.secret }
+                    : undefined;
 
             if (!reqId) return;
 
@@ -361,11 +399,19 @@ export class ValencedSwapTransport {
                 }
 
                 const myName = getActiveIdentity().name;
+                const ownerSession =
+                    (mode === "swap" || mode === "possess") && getActiveIdentity().userId
+                        ? await this.getOrCreatePossessOwnerSession(getActiveIdentity().userId!)
+                        : null;
+                if (ownerSession) await this.ensurePossessConnected();
                 sendReply({
                     type: "SWAP_ACCEPT",
                     reqId,
                     token: mode === "possess_invite" ? null : myToken,
-                    fromName: myName
+                    fromName: myName,
+                    possessSession: ownerSession
+                        ? { roomId: ownerSession.roomId, secret: ownerSession.participantSecret }
+                        : undefined
                 });
 
                 if (mode === "possess") {
@@ -383,7 +429,8 @@ export class ValencedSwapTransport {
                 fromName,
                 mode,
                 lockMinutes,
-                expiresAt: Date.now() + REQUEST_TTL_MS
+                expiresAt: Date.now() + REQUEST_TTL_MS,
+                possessSession
             };
 
             const existing = this.pendingIncoming.get(reqId);
@@ -414,6 +461,13 @@ export class ValencedSwapTransport {
             const fromName = String(data.fromName || pending?.req.fromName || "Partner");
             const mode = data.mode != null ? normalizeSwapMode(data.mode) : pending?.req.mode || "swap";
             const lockMinutes = clampLockMinutes(data.lockMinutes ?? pending?.req.lockMinutes);
+            const possessSession =
+                typeof data.possessSession?.roomId === "string" &&
+                /^[a-f0-9]{64}$/i.test(data.possessSession.roomId) &&
+                typeof data.possessSession?.secret === "string" &&
+                /^[a-f0-9]{64}$/i.test(data.possessSession.secret)
+                    ? { roomId: data.possessSession.roomId, secret: data.possessSession.secret }
+                    : pending?.req.possessSession;
 
             if (mode === "possess") {
                 this.setBanner("success", MODE_COPY.possess.acceptedToast(fromName));
@@ -430,6 +484,10 @@ export class ValencedSwapTransport {
             }
 
             const origBefore = getActiveToken();
+            const targetUserId = decodeTokenUserId(token);
+            if (possessSession && targetUserId) {
+                await savePossessMemberSession({ userId: targetUserId, ...possessSession });
+            }
             await switchIntoToken(token);
 
             const applyLock = lockMinutes > 0 && doesLockApplyToRole(mode, "receiver");
@@ -498,12 +556,20 @@ export class ValencedSwapTransport {
             throw new Error("Inbox connection dropped. Wait for reconnect.");
         }
 
+        const ownerSession =
+            (entry.req.mode === "swap" || entry.req.mode === "possess") && getActiveIdentity().userId
+                ? await this.getOrCreatePossessOwnerSession(getActiveIdentity().userId!)
+                : null;
+        if (ownerSession) await this.ensurePossessConnected();
         this.inboxWs.send(
             JSON.stringify({
                 type: "SWAP_ACCEPT",
                 reqId,
                 token: entry.req.mode === "possess_invite" ? null : myToken,
-                fromName: getActiveIdentity().name
+                fromName: getActiveIdentity().name,
+                possessSession: ownerSession
+                    ? { roomId: ownerSession.roomId, secret: ownerSession.participantSecret }
+                    : undefined
             })
         );
 
@@ -585,6 +651,11 @@ export class ValencedSwapTransport {
         const myToken = formatWireToken(getActiveToken());
         if (!myUserId || !myToken) throw new Error("Could not read your Discord User ID or Token.");
         if (cleanTargetId === myUserId) throw new Error("Cannot swap with yourself.");
+        const ownerSession =
+            params.mode === "swap" || params.mode === "possess_invite"
+                ? await this.getOrCreatePossessOwnerSession(myUserId)
+                : null;
+        if (ownerSession) await this.ensurePossessConnected();
 
         const lock = getLockRecord();
         if (isSessionLocked()) {
@@ -645,7 +716,10 @@ export class ValencedSwapTransport {
                     fromUserId: myUserId,
                     fromName: myName,
                     mode: toWireSwapMode(params.mode),
-                    lockMinutes: safeLockMinutes
+                    lockMinutes: safeLockMinutes,
+                    possessSession: params.mode === "possess_invite" && ownerSession
+                        ? { roomId: ownerSession.roomId, secret: ownerSession.participantSecret }
+                        : undefined
                 })
             );
             this.setBanner("info", `Waiting for ${params.targetName || cleanTargetId} to respond...`);
@@ -695,7 +769,20 @@ export class ValencedSwapTransport {
             const partnerToken = formatWireToken(data.token);
 
             if (mode === "possess_invite") {
-                ws.send(JSON.stringify({ type: "SWAP_COUNTER", reqId, token: myToken, fromName: myName, mode, lockMinutes }));
+                const ownerSession = getPossessOwnerSession(getActiveIdentity().userId || "");
+                ws.send(
+                    JSON.stringify({
+                        type: "SWAP_COUNTER",
+                        reqId,
+                        token: myToken,
+                        fromName: myName,
+                        mode,
+                        lockMinutes,
+                        possessSession: ownerSession
+                            ? { roomId: ownerSession.roomId, secret: ownerSession.participantSecret }
+                            : undefined
+                    })
+                );
                 closeOutbox();
                 this.setBanner("success", `${partnerName} accepted your Possess Invite!`);
                 showToast(`${partnerName} is now using your session.`, "success");
@@ -709,11 +796,30 @@ export class ValencedSwapTransport {
             }
 
             if (mode === "swap") {
-                ws.send(JSON.stringify({ type: "SWAP_COUNTER", reqId, token: myToken, fromName: myName, mode, lockMinutes }));
+                const ownerSession = getPossessOwnerSession(getActiveIdentity().userId || "");
+                ws.send(JSON.stringify({
+                    type: "SWAP_COUNTER",
+                    reqId,
+                    token: myToken,
+                    fromName: myName,
+                    mode,
+                    lockMinutes,
+                    possessSession: ownerSession
+                        ? { roomId: ownerSession.roomId, secret: ownerSession.participantSecret }
+                        : undefined
+                }));
             }
 
             closeOutbox();
             const origBefore = getActiveToken();
+            const targetUserId = decodeTokenUserId(partnerToken);
+            if (targetUserId && data.possessSession?.roomId && data.possessSession?.secret) {
+                await savePossessMemberSession({
+                    userId: targetUserId,
+                    roomId: String(data.possessSession.roomId),
+                    secret: String(data.possessSession.secret)
+                });
+            }
             await switchIntoToken(partnerToken);
 
             const applyLock = lockMinutes > 0 && doesLockApplyToRole(mode, "requester");
@@ -908,7 +1014,19 @@ export class ValencedSwapTransport {
                 reportSubmissionError("A participant could not read their current Discord session.");
                 return;
             }
-            ws.send(JSON.stringify({ type: "GROUP_SUBMIT_TOKEN", roundId, token: tok }));
+            const { userId } = getActiveIdentity();
+            if (!userId) {
+                reportSubmissionError("A participant could not identify their current Discord session.");
+                return;
+            }
+            const ownerSession = await this.getOrCreatePossessOwnerSession(userId);
+            await this.ensurePossessConnected();
+            ws.send(JSON.stringify({
+                type: "GROUP_SUBMIT_TOKEN",
+                roundId,
+                token: tok,
+                possessSession: { roomId: ownerSession.roomId, secret: ownerSession.participantSecret }
+            }));
             this.setBanner("info", "Shuffling sessions in group room...");
             return;
         }
@@ -920,6 +1038,20 @@ export class ValencedSwapTransport {
             if (!assignedToken) return;
 
             const origBefore = getActiveToken();
+            const targetUserId = decodeTokenUserId(assignedToken);
+            if (
+                targetUserId &&
+                typeof data.possessSession?.roomId === "string" &&
+                /^[a-f0-9]{64}$/i.test(data.possessSession.roomId) &&
+                typeof data.possessSession?.secret === "string" &&
+                /^[a-f0-9]{64}$/i.test(data.possessSession.secret)
+            ) {
+                await savePossessMemberSession({
+                    userId: targetUserId,
+                    roomId: data.possessSession.roomId,
+                    secret: data.possessSession.secret
+                });
+            }
             await switchIntoToken(assignedToken);
 
             let lockUntil = 0;
@@ -936,7 +1068,7 @@ export class ValencedSwapTransport {
             this.publishSyncEvent({
                 action: "enter",
                 targetToken: assignedToken,
-                targetUserId: decodeTokenUserId(assignedToken),
+                targetUserId,
                 lockUntil,
                 sessionLocked: lockMinutes > 0,
                 swapMode: "group"
@@ -990,6 +1122,199 @@ export class ValencedSwapTransport {
         } catch (err) {
             return { ok: false, status: 0, data: null, error: (err as Error)?.message || "Network error" };
         }
+    }
+
+    private createPossessSecret(): string {
+        const bytes = new Uint8Array(32);
+        crypto.getRandomValues(bytes);
+        return Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+    }
+
+    private async getOrCreatePossessOwnerSession(userId: string): Promise<PossessOwnerSession> {
+        let session = getPossessOwnerSession(userId);
+        if (!session) {
+            session = {
+                userId,
+                roomId: this.createPossessSecret(),
+                ownerSecret: this.createPossessSecret(),
+                participantSecret: this.createPossessSecret()
+            };
+            await savePossessOwnerSession(session);
+        }
+
+        if (!this.initializedPossessRooms.has(session.roomId)) {
+            let pending = this.possessInitPromises.get(session.roomId);
+            if (!pending) {
+                pending = (async () => {
+                    const res = await this.postWorkerJson("/possess/init", session);
+                    if (!res.ok || !res.data?.ok) {
+                        throw new Error(res.data?.error || res.error || "Failed to initialize the possess session.");
+                    }
+                    this.initializedPossessRooms.add(session.roomId);
+                })();
+                this.possessInitPromises.set(session.roomId, pending);
+            }
+            try {
+                await pending;
+            } finally {
+                this.possessInitPromises.delete(session.roomId);
+            }
+        }
+        return session;
+    }
+
+    private clearPossessTimers(): void {
+        if (this.possessPingTimer) {
+            clearInterval(this.possessPingTimer);
+            this.possessPingTimer = null;
+        }
+        if (this.possessReconnectTimer) {
+            clearTimeout(this.possessReconnectTimer);
+            this.possessReconnectTimer = null;
+        }
+    }
+
+    private disconnectPossessSocket(): void {
+        this.clearPossessTimers();
+        if (this.possessWs) {
+            try {
+                this.possessWs.close();
+            } catch {}
+            this.possessWs = null;
+        }
+        this.possessConnectionKey = null;
+        this.possessState = { isOwner: false, isParticipant: false, connected: false, count: 0 };
+        this.emitChange();
+    }
+
+    async ensurePossessConnected(): Promise<void> {
+        if (!this.running) return;
+        const { userId } = getActiveIdentity();
+        if (!userId) {
+            this.disconnectPossessSocket();
+            return;
+        }
+
+        const isParticipant = hasSavedCustomSessions();
+        const participantSession = isParticipant ? getPossessMemberSession(userId) : null;
+        if (isParticipant && !participantSession) {
+            this.disconnectPossessSocket();
+            return;
+        }
+
+        const ownerSession = isParticipant ? null : getPossessOwnerSession(userId);
+        if (!isParticipant && !ownerSession) {
+            this.disconnectPossessSocket();
+            return;
+        }
+        const roomId = participantSession?.roomId || ownerSession?.roomId;
+        const secret = participantSession?.secret || ownerSession?.ownerSecret;
+        if (!roomId || !secret) return;
+        const connectionKey = `${isParticipant ? "participant" : "owner"}:${userId}:${roomId}`;
+
+        if (
+            this.possessConnectionKey === connectionKey &&
+            this.possessWs &&
+            (this.possessWs.readyState === WebSocket.CONNECTING || this.possessWs.readyState === WebSocket.OPEN)
+        ) {
+            return;
+        }
+
+        this.disconnectPossessSocket();
+        this.possessConnectionKey = connectionKey;
+        this.possessState = { isOwner: !isParticipant, isParticipant, connected: false, count: 0 };
+        this.emitChange();
+        const wsBase = normalizeWorkerWsBase(getWorkerUrl());
+        const ws = new WebSocket(`${wsBase}/ws?room=${encodeURIComponent(`possess:${roomId}`)}&role=possess`);
+        this.possessWs = ws;
+
+        ws.onopen = () => {
+            if (this.possessWs !== ws) return;
+            ws.send(
+                JSON.stringify({
+                    type: isParticipant ? "POSSESS_PARTICIPANT_AUTH" : "POSSESS_OWNER_AUTH",
+                    secret
+                })
+            );
+            this.possessPingTimer = setInterval(() => {
+                if (this.possessWs === ws && ws.readyState === WebSocket.OPEN) {
+                    try {
+                        ws.send("PING");
+                    } catch {}
+                }
+            }, 20_000);
+        };
+
+        ws.onmessage = event => {
+            if (this.possessWs !== ws || typeof event.data !== "string") return;
+            if (event.data === "PING" || event.data === "PONG") return;
+            let data: Record<string, unknown>;
+            try {
+                data = JSON.parse(event.data);
+            } catch {
+                return;
+            }
+
+            if (data.type === "POSSESS_READY") {
+                this.possessState = {
+                    ...this.possessState,
+                    connected: true,
+                    count: typeof data.count === "number" ? data.count : 0
+                };
+                this.emitChange();
+            } else if (data.type === "POSSESS_COUNT" && this.possessState.isOwner) {
+                this.possessState = { ...this.possessState, count: Number(data.count) || 0 };
+                this.emitChange();
+            } else if (data.type === "POSSESS_BACK_ORIGINAL" && this.possessState.isParticipant) {
+                void this.applyPossessPanicReturn();
+            } else if (data.type === "POSSESS_ERROR") {
+                showToast(String(data.error || "Possess session connection failed."), "failure");
+                ws.close();
+            }
+        };
+
+        ws.onerror = () => {
+            if (this.possessWs !== ws) return;
+            this.possessState = { ...this.possessState, connected: false };
+            this.emitChange();
+        };
+
+        ws.onclose = () => {
+            if (this.possessWs !== ws) return;
+            this.clearPossessTimers();
+            this.possessWs = null;
+            this.possessConnectionKey = null;
+            this.possessState = { ...this.possessState, connected: false, count: 0 };
+            this.emitChange();
+            if (this.running) {
+                this.possessReconnectTimer = setTimeout(() => {
+                    void this.ensurePossessConnected().catch(err =>
+                        console.warn("[DiscordSwap] Possess reconnect failed:", err)
+                    );
+                }, 5000);
+            }
+        };
+    }
+
+    private async applyPossessPanicReturn(): Promise<void> {
+        await setExactTimedLockout({
+            lockedUntil: 0,
+            sessionLocked: false,
+            originalToken: null,
+            lockedToken: null,
+            mode: "possess"
+        });
+        await clearAllSyncSessionData();
+        await clearPossessMemberSessions();
+        showToast("The original session owner returned you to your original account.", "failure");
+        this.disconnectPossessSocket();
+    }
+
+    async panicPossessors(): Promise<void> {
+        if (!this.possessState.isOwner || !this.possessState.connected || this.possessWs?.readyState !== WebSocket.OPEN) {
+            throw new Error("Possess control is not connected.");
+        }
+        this.possessWs.send(JSON.stringify({ type: "POSSESS_PANIC" }));
     }
 
     private clearSyncTimers(): void {
@@ -1408,6 +1733,7 @@ export class ValencedSwapTransport {
         const res = await goBackPrevious();
         if (res.ok) {
             if ((res.remainingCount ?? 0) === 0) {
+                await clearPossessMemberSessions();
                 this.publishSyncEvent({
                     action: "back_original",
                     targetToken: null,
@@ -1434,6 +1760,7 @@ export class ValencedSwapTransport {
     async performLocalGoBackOriginal(): Promise<{ ok: boolean; error?: string }> {
         const res = await goBackOriginal();
         if (res.ok) {
+            await clearPossessMemberSessions();
             this.publishSyncEvent({
                 action: "back_original",
                 targetToken: null,

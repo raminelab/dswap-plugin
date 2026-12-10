@@ -16,6 +16,8 @@ import {
     type IncomingPolicy,
     type LockRecord,
     MAX_SESSION_STACK,
+    type PossessMemberSession,
+    type PossessOwnerSession,
     type SavedSession,
     type SyncConfig
 } from "./types";
@@ -25,6 +27,8 @@ const KEY_LOCKOUT = "dswap_v2_lockout";
 const KEY_POLICY = "dswap_v2_policy";
 const KEY_SYNC = "dswap_v2_sync";
 const KEY_DEVICE_ID = "dswap_v2_device_id";
+const KEY_POSSESS_OWNERS = "dswap_v2_possess_owners";
+const KEY_POSSESS_MEMBERS = "dswap_v2_possess_members";
 
 const AuthenticationStore = findStoreLazy("AuthenticationStore");
 const AuthActions = findByPropsLazy("loginToken");
@@ -40,6 +44,8 @@ let cachedLockout: LockRecord | null = null;
 let cachedPolicy: IncomingPolicy = { autoAccept: false, autoReject: false };
 let cachedSyncConfig: SyncConfig | null = null;
 let cachedDeviceId = "";
+let cachedPossessOwnerSessions: PossessOwnerSession[] = [];
+let cachedPossessMemberSessions: PossessMemberSession[] = [];
 let hooksInstalled = false;
 let internalTokenSwitchUntil = 0;
 let inFlightSwitchToken: string | null = null;
@@ -276,17 +282,33 @@ export async function loadPersistedState(): Promise<{
     syncConfig: SyncConfig | null;
     deviceId: string;
 }> {
-    const [stackRaw, lockoutRaw, policyRaw, syncRaw, devIdRaw] = await Promise.all([
+    const [stackRaw, lockoutRaw, policyRaw, syncRaw, devIdRaw, possessOwnersRaw, possessMembersRaw] = await Promise.all([
         dsGet<SavedSession[]>(KEY_STACK),
         dsGet<LockRecord | null>(KEY_LOCKOUT),
         dsGet<Partial<IncomingPolicy> | null>(KEY_POLICY),
         dsGet<SyncConfig | null>(KEY_SYNC),
-        dsGet<string | null>(KEY_DEVICE_ID)
+        dsGet<string | null>(KEY_DEVICE_ID),
+        dsGet<PossessOwnerSession[] | null>(KEY_POSSESS_OWNERS),
+        dsGet<PossessMemberSession[] | null>(KEY_POSSESS_MEMBERS)
     ]);
 
     cachedStack = Array.isArray(stackRaw) ? stackRaw : [];
     cachedLockout = lockoutRaw && typeof lockoutRaw === "object" ? lockoutRaw : null;
     cachedSyncConfig = syncRaw && typeof syncRaw === "object" && syncRaw.codeHash ? syncRaw : null;
+    cachedPossessOwnerSessions = Array.isArray(possessOwnersRaw)
+        ? possessOwnersRaw.filter(
+              session =>
+                  Boolean(session && /^\d{15,22}$/.test(session.userId) && /^[a-f0-9]{64}$/i.test(session.roomId) &&
+                      /^[a-f0-9]{64}$/i.test(session.ownerSecret) && /^[a-f0-9]{64}$/i.test(session.participantSecret))
+          )
+        : [];
+    cachedPossessMemberSessions = Array.isArray(possessMembersRaw)
+        ? possessMembersRaw.filter(
+              session =>
+                  Boolean(session && /^\d{15,22}$/.test(session.userId) && /^[a-f0-9]{64}$/i.test(session.roomId) &&
+                      /^[a-f0-9]{64}$/i.test(session.secret))
+          )
+        : [];
 
     if (typeof devIdRaw === "string" && devIdRaw.trim()) {
         cachedDeviceId = devIdRaw.trim();
@@ -311,6 +333,29 @@ export async function loadPersistedState(): Promise<{
 
 export function getSyncConfig(): SyncConfig | null {
     return cachedSyncConfig;
+}
+
+export function getPossessOwnerSession(userId: string): PossessOwnerSession | null {
+    return cachedPossessOwnerSessions.find(session => session.userId === userId) || null;
+}
+
+export async function savePossessOwnerSession(session: PossessOwnerSession): Promise<void> {
+    cachedPossessOwnerSessions = [...cachedPossessOwnerSessions.filter(item => item.userId !== session.userId), session].slice(-20);
+    await dsSet(KEY_POSSESS_OWNERS, cachedPossessOwnerSessions);
+}
+
+export function getPossessMemberSession(userId: string): PossessMemberSession | null {
+    return cachedPossessMemberSessions.find(session => session.userId === userId) || null;
+}
+
+export async function savePossessMemberSession(session: PossessMemberSession): Promise<void> {
+    cachedPossessMemberSessions = [...cachedPossessMemberSessions.filter(item => item.userId !== session.userId), session].slice(-20);
+    await dsSet(KEY_POSSESS_MEMBERS, cachedPossessMemberSessions);
+}
+
+export async function clearPossessMemberSessions(): Promise<void> {
+    cachedPossessMemberSessions = [];
+    await dsSet(KEY_POSSESS_MEMBERS, cachedPossessMemberSessions);
 }
 
 export function getSyncDeviceId(): string {

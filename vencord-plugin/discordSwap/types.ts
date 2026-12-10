@@ -62,6 +62,26 @@ export interface SyncDevice {
     deviceLabel: string;
 }
 
+export interface PossessOwnerSession {
+    userId: string;
+    roomId: string;
+    ownerSecret: string;
+    participantSecret: string;
+}
+
+export interface PossessMemberSession {
+    userId: string;
+    roomId: string;
+    secret: string;
+}
+
+export interface PossessPublicState {
+    isOwner: boolean;
+    isParticipant: boolean;
+    connected: boolean;
+    count: number;
+}
+
 export interface SyncConfig {
     code: string;
     codeHash: string;
@@ -97,6 +117,7 @@ export interface IncomingSwapRequest {
     lockMinutes: number;
     expiresAt: number;
     originalToken: string | null;
+    possessSession?: { roomId: string; secret: string };
 }
 
 export interface OutgoingSwapRequest {

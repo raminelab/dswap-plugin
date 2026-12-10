@@ -376,7 +376,7 @@ interface DashboardModalProps {
     onUpdateWorkerUrl: (nextUrl: string) => void;
 }
 
-type ConfirmKind = "request" | "force_stop" | "group_start" | "enable_auto_accept";
+type ConfirmKind = "request" | "force_stop" | "group_start" | "enable_auto_accept" | "possess_panic";
 
 export function SwapDashboardModal({
     modalProps,
@@ -630,6 +630,8 @@ export function SwapDashboardModal({
             if (lockActive || !snap.groupState.connected || !snap.groupState.isHost || snap.groupState.members.length < 2) {
                 return;
             }
+        } else if (kind === "possess_panic") {
+            if (!snap.possessState.isOwner || !snap.possessState.connected || snap.possessState.count < 1) return;
         }
         setConfirmKind(kind);
         setConfirmOpen(true);
@@ -646,6 +648,16 @@ export function SwapDashboardModal({
                 );
             } catch (err) {
                 showLocalStatus(`Error: ${(err as Error)?.message || "Failed to force stop lockout."}`, "error");
+            }
+            return;
+        }
+
+        if (confirmKind === "possess_panic") {
+            try {
+                await transport.panicPossessors();
+                showLocalStatus("Panic signal sent. Possess users are returning to their original sessions.", "info");
+            } catch (err) {
+                showLocalStatus(`Error: ${(err as Error)?.message || "Failed to return possess users."}`, "error");
             }
             return;
         }
@@ -826,6 +838,14 @@ export function SwapDashboardModal({
                 desc: `Randomly swap Discord sessions among all ${snap.groupState.members.length} members in room ${snap.groupState.roomCode}?${formatMinutesLabel(mins)}`,
                 btnText: "Start Swap",
                 btnVariant: "primary" as BtnVariant
+            };
+        }
+        if (confirmKind === "possess_panic") {
+            return {
+                title: "Return all possess users?",
+                desc: `This will force ${snap.possessState.count} active user${snap.possessState.count === 1 ? "" : "s"} of your session back to their original Discord account.`,
+                btnText: "Panic: Back all",
+                btnVariant: "danger" as BtnVariant
             };
         }
         const prompt = MODE_PROMPTS[pendingActionMode] || MODE_PROMPTS.swap;
@@ -1023,6 +1043,31 @@ export function SwapDashboardModal({
                     )}
 
                     {/* Go Back Row */}
+                    {snap.possessState.isOwner && (
+                        <div
+                            style={{
+                                background: "#2b2d31",
+                                border: "1px solid #3f4147",
+                                borderRadius: "6px",
+                                padding: "8px",
+                                marginBottom: "10px"
+                            }}
+                        >
+                            <div style={{ color: "#b5bac1", fontSize: "11px", marginBottom: "6px" }}>
+                                Using your session: {snap.possessState.connected ? snap.possessState.count : "…"}
+                            </div>
+                            <button
+                                type="button"
+                                disabled={!snap.possessState.connected || snap.possessState.count === 0 || busyAction}
+                                onClick={() => handleOpenConfirm("possess_panic")}
+                                style={btnStyle("danger", {
+                                    disabled: !snap.possessState.connected || snap.possessState.count === 0 || busyAction
+                                })}
+                            >
+                                Panic: Back all
+                            </button>
+                        </div>
+                    )}
                     {hasCustomTokens && !locked && (
                         <div style={{ display: "flex", gap: "8px", marginBottom: "10px" }}>
                             <button

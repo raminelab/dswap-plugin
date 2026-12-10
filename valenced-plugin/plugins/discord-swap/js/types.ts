@@ -41,6 +41,26 @@ export interface SyncDevice {
     label: string;
 }
 
+export interface PossessOwnerSession {
+    userId: string;
+    roomId: string;
+    ownerSecret: string;
+    participantSecret: string;
+}
+
+export interface PossessMemberSession {
+    userId: string;
+    roomId: string;
+    secret: string;
+}
+
+export interface PossessPublicState {
+    isOwner: boolean;
+    isParticipant: boolean;
+    connected: boolean;
+    count: number;
+}
+
 export interface SyncPayloadState {
     action: "enter" | "back_previous" | "back_original" | "force_stop" | "lock_expired" | "idle";
     targetToken?: string | null;
@@ -68,6 +88,8 @@ export interface PersistedPluginState {
     policy: IncomingPolicy;
     syncConfig: SyncConfig | null;
     deviceId: string;
+    possessOwnerSessions: PossessOwnerSession[];
+    possessMemberSessions: PossessMemberSession[];
 }
 
 export interface IncomingSwapRequest {
@@ -77,6 +99,7 @@ export interface IncomingSwapRequest {
     mode: SwapMode;
     lockMinutes: number;
     expiresAt: number;
+    possessSession?: { roomId: string; secret: string };
 }
 
 export interface OutgoingSwapRequest {

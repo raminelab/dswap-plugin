@@ -650,6 +650,43 @@ export function DiscordSwapDashboard({ transport }: { transport: ValencedSwapTra
         );
     };
 
+    const openPossessPanicModal = () => {
+        const count = snap.possessState.count;
+        if (!snap.possessState.isOwner || !snap.possessState.connected || count < 1) return;
+        const alertKey = `dswap-possess-panic-${Date.now()}`;
+        AlertActionCreators.openAlert(
+            alertKey,
+            <AlertModal
+                title="Return all possess users?"
+                content={`This will force ${count} active user${count === 1 ? "" : "s"} of your session back to their original Discord account.`}
+                actions={
+                    <>
+                        <AlertActionButton
+                            variant="destructive"
+                            text="Panic: Back all"
+                            onPress={() => {
+                                AlertActionCreators.dismissAlert(alertKey);
+                                void transport
+                                    .panicPossessors()
+                                    .then(() => showStatus("Panic signal sent. Possess users are returning to their original sessions.", "info"))
+                                    .catch(err =>
+                                        showStatus(`Error: ${(err as Error)?.message || "Failed to return possess users."}`, "error")
+                                    );
+                            }}
+                        />
+                        <AlertActionButton
+                            variant="secondary"
+                            text="Cancel"
+                            onPress={() => AlertActionCreators.dismissAlert(alertKey)}
+                        />
+                    </>
+                }
+            />,
+            undefined,
+            { dismissable: true }
+        );
+    };
+
     const openGroupStartModal = () => {
         const members = snap.groupState.members;
         if (lockActive || !snap.groupState.connected || !snap.groupState.isHost || members.length < 2) return;
@@ -1271,6 +1308,29 @@ export function DiscordSwapDashboard({ transport }: { transport: ValencedSwapTra
                     )}
 
                     {/* Go Back Row */}
+                    {snap.possessState.isOwner && (
+                        <View
+                            style={{
+                                backgroundColor: "#2b2d31",
+                                borderWidth: 1,
+                                borderColor: "#3f4147",
+                                borderRadius: 6,
+                                padding: 8,
+                                marginBottom: 10,
+                                gap: 6
+                            }}
+                        >
+                            <Text variant="text-xs/normal" style={{ color: "#b5bac1", fontSize: 11 }}>
+                                Using your session: {snap.possessState.connected ? snap.possessState.count : "…"}
+                            </Text>
+                            <ExtButton
+                                variant="danger"
+                                text="Panic: Back all"
+                                disabled={!snap.possessState.connected || snap.possessState.count === 0 || busyAction}
+                                onPress={openPossessPanicModal}
+                            />
+                        </View>
+                    )}
                     {hasCustomTokens && !locked && (
                         <View style={{ flexDirection: "row", gap: 8, marginBottom: 10 }}>
                             <ExtButton

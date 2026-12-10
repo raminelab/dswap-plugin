@@ -163,6 +163,9 @@ export default plugin<{ jsonStorage: PersistedPluginState }>({
 
         tickTimer = setInterval(() => {
             void transport.checkLockExpiryAndSync();
+            void transport.ensurePossessConnected().catch(err =>
+                console.warn("[DiscordSwap] Possess connection failed:", err)
+            );
 
             const curId = getActiveIdentity().userId;
             if (curId && curId !== lastKnownUserId) {

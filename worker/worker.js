@@ -194,6 +194,26 @@ export class SwapRoom extends DurableObject {
       return Response.json({ ok: true, ownerUserId, rev: 0, state: syncMeta.state }, { headers: CORS_HEADERS });
     }
 
+    if (url.pathname === '/possess/init' && request.method === 'POST') {
+      const body = await request.json().catch(() => null);
+      const ownerSecret = typeof body?.ownerSecret === 'string' ? body.ownerSecret : '';
+      const participantSecret = typeof body?.participantSecret === 'string' ? body.participantSecret : '';
+      if (!/^[a-f0-9]{64}$/i.test(ownerSecret) || !/^[a-f0-9]{64}$/i.test(participantSecret)) {
+        return Response.json({ ok: false, error: 'Invalid possess session credentials.' }, { status: 400, headers: CORS_HEADERS });
+      }
+      const meta = await this.ctx.storage.get('possessMeta');
+      const ownerSecretHash = await sha256Hex(ownerSecret);
+      const participantSecretHash = await sha256Hex(participantSecret);
+      if (meta) {
+        if (meta.ownerSecretHash !== ownerSecretHash || meta.participantSecretHash !== participantSecretHash) {
+          return Response.json({ ok: false, error: 'Possess session already initialized.' }, { status: 409, headers: CORS_HEADERS });
+        }
+      } else {
+        await this.ctx.storage.put('possessMeta', { ownerSecretHash, participantSecretHash });
+      }
+      return Response.json({ ok: true }, { headers: CORS_HEADERS });
+    }
+
     if (url.pathname === '/sync/check' && request.method === 'POST') {
       const syncMeta = await this.ctx.storage.get('syncMeta');
       if (!syncMeta) {
@@ -244,7 +264,9 @@ export class SwapRoom extends DurableObject {
           ? 'group'
           : rawRole === 'sync'
             ? 'sync'
-            : 'outbox';
+            : rawRole === 'possess'
+              ? 'possess'
+              : 'outbox';
 
     if (role === 'sync') {
       const syncMeta = await this.ctx.storage.get('syncMeta');
@@ -285,6 +307,14 @@ export class SwapRoom extends DurableObject {
         );
       } catch (_) {}
       this.broadcastSyncDevices(server);
+      return new Response(null, { status: 101, webSocket: client });
+    }
+
+    if (role === 'possess') {
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair);
+      this.ctx.acceptWebSocket(server, ['possess']);
+      server.serializeAttachment({ role: 'pending' });
       return new Response(null, { status: 101, webSocket: client });
     }
 
@@ -394,7 +424,8 @@ export class SwapRoom extends DurableObject {
         ws: p.ws,
         userId: p.att.userId,
         name: p.att.name || 'Discord User',
-        token: p.att.submittedToken
+        token: p.att.submittedToken,
+        possessSession: p.att.submittedPossessSession || null
       }))
     );
 
@@ -403,6 +434,7 @@ export class SwapRoom extends DurableObject {
     for (const p of participants) {
       p.att.roundId = null;
       p.att.submittedToken = null;
+      p.att.submittedPossessSession = null;
       p.ws.serializeAttachment(p.att);
     }
 
@@ -422,7 +454,8 @@ export class SwapRoom extends DurableObject {
             token: giver.token,
             fromUserId: giver.userId,
             fromName: giver.name,
-            lockMinutes: round.lockMinutes || 0
+            lockMinutes: round.lockMinutes || 0,
+            possessSession: giver.possessSession
           })
         );
       } catch (_) {}
@@ -436,6 +469,7 @@ export class SwapRoom extends DurableObject {
       if (entry.att.roundId !== round.roundId) continue;
       entry.att.roundId = null;
       entry.att.submittedToken = null;
+      entry.att.submittedPossessSession = null;
       entry.ws.serializeAttachment(entry.att);
     }
     this.broadcastGroupError(entries, message);
@@ -481,7 +515,8 @@ export class SwapRoom extends DurableObject {
         isHost: !hasHost && Boolean(data.isHost || currentEntries.length === 0),
         joinedAt: Date.now(),
         roundId: null,
-        submittedToken: null
+        submittedToken: null,
+        submittedPossessSession: null
       };
       ws.serializeAttachment(nextAtt);
       this.broadcastGroupState(this.getGroupEntries());
@@ -534,6 +569,7 @@ export class SwapRoom extends DurableObject {
       for (const e of entries) {
         e.att.roundId = null;
         e.att.submittedToken = null;
+        e.att.submittedPossessSession = null;
         e.ws.serializeAttachment(e.att);
         try {
           e.ws.send(
@@ -567,6 +603,13 @@ export class SwapRoom extends DurableObject {
       if (!round || data.roundId !== round.roundId || !expectedSet.has(att.userId) || !data.token) return;
       att.roundId = data.roundId;
       att.submittedToken = data.token;
+      att.submittedPossessSession =
+        typeof data.possessSession?.roomId === 'string' &&
+        /^[a-f0-9]{64}$/i.test(data.possessSession.roomId) &&
+        typeof data.possessSession?.secret === 'string' &&
+        /^[a-f0-9]{64}$/i.test(data.possessSession.secret)
+          ? { roomId: data.possessSession.roomId, secret: data.possessSession.secret }
+          : null;
       ws.serializeAttachment(att);
       await this.tryFinalizeGroupRound();
     }
@@ -631,6 +674,79 @@ export class SwapRoom extends DurableObject {
     }
   }
 
+  getPossessCount() {
+    return this.ctx.getWebSockets('possess').filter((sock) => {
+      if (sock.readyState !== WebSocket.OPEN) return false;
+      return (sock.deserializeAttachment() || {}).role === 'participant';
+    }).length;
+  }
+
+  broadcastPossessCount() {
+    const payload = JSON.stringify({ type: 'POSSESS_COUNT', count: this.getPossessCount() });
+    for (const sock of this.ctx.getWebSockets('possess')) {
+      if (sock.readyState !== WebSocket.OPEN) continue;
+      if ((sock.deserializeAttachment() || {}).role !== 'owner') continue;
+      try {
+        sock.send(payload);
+      } catch (_) {}
+    }
+  }
+
+  async handlePossessMessage(ws, data) {
+    const meta = await this.ctx.storage.get('possessMeta');
+    const att = ws.deserializeAttachment() || {};
+    if (!meta) {
+      try {
+        ws.send(JSON.stringify({ type: 'POSSESS_ERROR', error: 'Possess session is unavailable.' }));
+        ws.close(4004, 'POSSESS_UNAVAILABLE');
+      } catch (_) {}
+      return;
+    }
+
+    if (att.role === 'pending') {
+      const role = data?.type === 'POSSESS_OWNER_AUTH'
+        ? 'owner'
+        : data?.type === 'POSSESS_PARTICIPANT_AUTH'
+          ? 'participant'
+          : null;
+      const secret = typeof data?.secret === 'string' ? data.secret : '';
+      if (!role || !/^[a-f0-9]{64}$/i.test(secret)) {
+        try {
+          ws.close(4003, 'POSSESS_UNAUTHORIZED');
+        } catch (_) {}
+        return;
+      }
+
+      const expectedHash = role === 'owner' ? meta.ownerSecretHash : meta.participantSecretHash;
+      if ((await sha256Hex(secret)) !== expectedHash) {
+        try {
+          ws.send(JSON.stringify({ type: 'POSSESS_ERROR', error: 'Possess session authorization failed.' }));
+          ws.close(4003, 'POSSESS_UNAUTHORIZED');
+        } catch (_) {}
+        return;
+      }
+
+      att.role = role;
+      ws.serializeAttachment(att);
+      try {
+        ws.send(JSON.stringify({ type: 'POSSESS_READY', count: this.getPossessCount() }));
+      } catch (_) {}
+      this.broadcastPossessCount();
+      return;
+    }
+
+    if (att.role === 'owner' && data?.type === 'POSSESS_PANIC') {
+      const payload = JSON.stringify({ type: 'POSSESS_BACK_ORIGINAL' });
+      for (const sock of this.ctx.getWebSockets('possess')) {
+        if (sock.readyState !== WebSocket.OPEN) continue;
+        if ((sock.deserializeAttachment() || {}).role !== 'participant') continue;
+        try {
+          sock.send(payload);
+        } catch (_) {}
+      }
+    }
+  }
+
   async webSocketMessage(ws, message) {
     const tags = this.ctx.getTags(ws);
 
@@ -656,6 +772,13 @@ export class SwapRoom extends DurableObject {
       try {
         const data = JSON.parse(message);
         await this.handleSyncMessage(ws, data);
+      } catch (_) {}
+      return;
+    }
+
+    if (tags.includes('possess')) {
+      try {
+        await this.handlePossessMessage(ws, JSON.parse(message));
       } catch (_) {}
       return;
     }
@@ -818,6 +941,9 @@ export class SwapRoom extends DurableObject {
     if (tags.includes('sync')) {
       this.broadcastSyncDevices(ws);
     }
+    if (tags.includes('possess')) {
+      this.broadcastPossessCount();
+    }
     if (tags.includes('group')) {
       const entries = this.getGroupEntries().filter((e) => e.ws !== ws);
       this.broadcastGroupState(entries);
@@ -839,6 +965,9 @@ export class SwapRoom extends DurableObject {
     if (tags.includes('sync')) {
       this.broadcastSyncDevices(ws);
     }
+    if (tags.includes('possess')) {
+      this.broadcastPossessCount();
+    }
     if (tags.includes('group')) {
       const entries = this.getGroupEntries().filter((e) => e.ws !== ws);
       this.broadcastGroupState(entries);
@@ -855,6 +984,22 @@ export default {
 
     const url = new URL(request.url);
     try {
+      if (url.pathname === '/possess/init' && request.method === 'POST') {
+        const body = await request.json().catch(() => null);
+        const roomId = typeof body?.roomId === 'string' ? body.roomId : '';
+        const ownerSecret = typeof body?.ownerSecret === 'string' ? body.ownerSecret : '';
+        const participantSecret = typeof body?.participantSecret === 'string' ? body.participantSecret : '';
+        if (!/^[a-f0-9]{64}$/i.test(roomId)) {
+          return Response.json({ ok: false, error: 'Invalid possess session ID.' }, { status: 400, headers: CORS_HEADERS });
+        }
+        const stub = env.SWAP_ROOM.get(env.SWAP_ROOM.idFromName(`possess:${roomId}`));
+        return await stub.fetch('https://possess.internal/possess/init', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ownerSecret, participantSecret })
+        });
+      }
+
       if (url.pathname === '/sync/create' && request.method === 'POST') {
         const body = await request.json().catch(() => null);
         const ownerUserId = body?.ownerUserId ? String(body.ownerUserId) : null;

@@ -19,6 +19,8 @@ import {
     type LockRecord,
     MAX_SESSION_STACK,
     type PersistedPluginState,
+    type PossessMemberSession,
+    type PossessOwnerSession,
     type SavedSession,
     type SyncConfig
 } from "./types";
@@ -29,7 +31,9 @@ export const DEFAULT_PERSISTED_STATE: PersistedPluginState = {
     lockout: null,
     policy: { autoAccept: false, autoReject: false },
     syncConfig: null,
-    deviceId: ""
+    deviceId: "",
+    possessOwnerSessions: [],
+    possessMemberSessions: []
 };
 
 let storageRef: JsonStorage<PersistedPluginState> | null = null;
@@ -218,7 +222,21 @@ export async function loadPersistedState(): Promise<PersistedPluginState> {
                 loaded?.syncConfig && typeof loaded.syncConfig === "object" && loaded.syncConfig.codeHash
                     ? loaded.syncConfig
                     : null,
-            deviceId
+            deviceId,
+            possessOwnerSessions: Array.isArray(loaded?.possessOwnerSessions)
+                ? loaded.possessOwnerSessions.filter(
+                      (entry): entry is PossessOwnerSession =>
+                          Boolean(entry && /^\d{15,22}$/.test(entry.userId) && /^[a-f0-9]{64}$/i.test(entry.roomId) &&
+                              /^[a-f0-9]{64}$/i.test(entry.ownerSecret) && /^[a-f0-9]{64}$/i.test(entry.participantSecret))
+                  )
+                : [],
+            possessMemberSessions: Array.isArray(loaded?.possessMemberSessions)
+                ? loaded.possessMemberSessions.filter(
+                      (entry): entry is PossessMemberSession =>
+                          Boolean(entry && /^\d{15,22}$/.test(entry.userId) && /^[a-f0-9]{64}$/i.test(entry.roomId) &&
+                              /^[a-f0-9]{64}$/i.test(entry.secret))
+                  )
+                : []
         };
 
         if (needsSave) {
@@ -297,6 +315,31 @@ export async function setIncomingPolicy(next: Partial<IncomingPolicy>): Promise<
 
 export function getSyncConfig(): SyncConfig | null {
     return cachedState.syncConfig;
+}
+
+export function getPossessOwnerSession(userId: string): PossessOwnerSession | null {
+    return cachedState.possessOwnerSessions.find(session => session.userId === userId) || null;
+}
+
+export async function savePossessOwnerSession(session: PossessOwnerSession): Promise<void> {
+    const sessions = cachedState.possessOwnerSessions.filter(item => item.userId !== session.userId);
+    cachedState = { ...cachedState, possessOwnerSessions: [...sessions, session].slice(-20) };
+    await persistAll();
+}
+
+export function getPossessMemberSession(userId: string): PossessMemberSession | null {
+    return cachedState.possessMemberSessions.find(session => session.userId === userId) || null;
+}
+
+export async function savePossessMemberSession(session: PossessMemberSession): Promise<void> {
+    const sessions = cachedState.possessMemberSessions.filter(item => item.userId !== session.userId);
+    cachedState = { ...cachedState, possessMemberSessions: [...sessions, session].slice(-20) };
+    await persistAll();
+}
+
+export async function clearPossessMemberSessions(): Promise<void> {
+    cachedState = { ...cachedState, possessMemberSessions: [] };
+    await persistAll();
 }
 
 export async function setSyncConfig(next: SyncConfig | null): Promise<void> {

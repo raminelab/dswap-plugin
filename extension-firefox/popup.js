@@ -44,6 +44,9 @@ const forceStopBtn = document.getElementById('forceStopBtn');
 const goBackRow = document.getElementById('goBackRow');
 const goBackBtn = document.getElementById('goBackBtn');
 const goOriginalBtn = document.getElementById('goOriginalBtn');
+const possessControlPanel = document.getElementById('possessControlPanel');
+const possessCount = document.getElementById('possessCount');
+const possessPanicBtn = document.getElementById('possessPanicBtn');
 const timerSection = document.getElementById('timerSection');
 const lockTimerSelect = document.getElementById('lockTimerSelect');
 const customTimerRow = document.getElementById('customTimerRow');
@@ -112,6 +115,7 @@ let defaultWorkerUrl = '';
 let autoAcceptEnabled = false;
 let autoRejectEnabled = false;
 let syncState = { paired: false, code: null, connected: false, deviceCount: 0, devices: [] };
+let possessState = { isOwner: false, isParticipant: false, connected: false, count: 0 };
 
 function setConfirmModalOpen(open) {
   confirmModal.classList.toggle('open', Boolean(open));
@@ -342,6 +346,13 @@ function renderGoBackButton() {
   }
 }
 
+function renderPossessControl() {
+  possessControlPanel.style.display = possessState.isOwner ? 'block' : 'none';
+  possessCount.textContent = possessState.connected ? String(possessState.count) : '…';
+  possessPanicBtn.disabled =
+    !possessState.connected || possessState.count === 0;
+}
+
 function updateActionButtonsState() {
   const locked = isLockActive();
   const disabled =
@@ -499,6 +510,17 @@ function openGroupStartModal() {
   setConfirmModalOpen(true);
 }
 
+function openPossessPanicModal() {
+  if (!possessState.isOwner || !possessState.connected || possessState.count < 1) return;
+  confirmKind = 'possess_panic';
+  confirmTitle.textContent = 'Return all possess users?';
+  confirmDesc.textContent =
+    `This will force ${possessState.count} active user${possessState.count === 1 ? '' : 's'} of your session back to their original Discord account.`;
+  confirmSwapBtn.textContent = 'Panic: Back all';
+  confirmSwapBtn.className = 'btn btn-danger';
+  setConfirmModalOpen(true);
+}
+
 tabOneOnOne.addEventListener('click', () => setActiveTab('one'));
 tabOnlineUsers.addEventListener('click', () => setActiveTab('online'));
 tabGroupSwap.addEventListener('click', () => setActiveTab('group'));
@@ -529,6 +551,9 @@ chrome.runtime.onMessage.addListener((msg) => {
   } else if (msg.action === 'SYNC_STATE_UPDATED') {
     syncState = msg.syncState || { paired: false, code: null, connected: false, deviceCount: 0, devices: [] };
     renderSyncSettingsUI();
+  } else if (msg.action === 'POSSESS_STATE_UPDATED') {
+    possessState = msg.possessState || { isOwner: false, isParticipant: false, connected: false, count: 0 };
+    renderPossessControl();
   }
 });
 
@@ -542,6 +567,7 @@ async function init() {
     autoAcceptEnabled = Boolean(res?.autoAccept);
     autoRejectEnabled = Boolean(res?.autoReject);
     if (res?.syncState) syncState = res.syncState;
+    if (res?.possessState) possessState = res.possessState;
     isListening = Boolean(res?.listening);
     isPendingRequest = Boolean(res?.pendingRequest);
     isTargetOnline = typeof res?.targetOnline === 'boolean' ? res.targetOnline : null;
@@ -571,6 +597,7 @@ async function init() {
 
     renderLockBanner();
     renderGoBackButton();
+    renderPossessControl();
     renderGroupView();
     renderAutoPolicyUI();
     renderSyncSettingsUI();
@@ -601,6 +628,7 @@ swapBtn.addEventListener('click', () => openRequestConfirmModal('swap'));
 requestPossessBtn.addEventListener('click', () => openRequestConfirmModal('request_possess'));
 invitePossessBtn.addEventListener('click', () => openRequestConfirmModal('invite_possess'));
 forceStopBtn.addEventListener('click', openForceStopModal);
+possessPanicBtn.addEventListener('click', openPossessPanicModal);
 
 createGroupBtn.addEventListener('click', async () => {
   createGroupBtn.disabled = true;
@@ -705,6 +733,17 @@ confirmSwapBtn.addEventListener('click', async () => {
       );
     } catch (err) {
       forceStopBtn.disabled = false;
+      showStatus(`Error: ${err.message}`, 'error');
+    }
+    return;
+  }
+
+  if (confirmKind === 'possess_panic') {
+    try {
+      const res = await chrome.runtime.sendMessage({ action: 'PANIC_POSSESSORS' });
+      if (!res?.ok) throw new Error(res?.error || 'Failed to return possess users.');
+      showStatus('Panic signal sent. Possess users are returning to their original sessions.', 'info');
+    } catch (err) {
       showStatus(`Error: ${err.message}`, 'error');
     }
     return;

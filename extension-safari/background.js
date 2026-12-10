@@ -5,6 +5,8 @@ const AUTO_ACCEPT_STORAGE_KEY = 'dswapAutoAccept';
 const AUTO_REJECT_STORAGE_KEY = 'dswapAutoReject';
 const SYNC_STORAGE_KEY = 'dswapSyncConfig';
 const SYNC_DEVICE_ID_KEY = 'dswapDeviceId';
+const POSSESS_OWNER_STORAGE_KEY = 'dswapPossessOwnerSessions';
+const POSSESS_MEMBER_STORAGE_KEY = 'dswapPossessMemberSessions';
 let currentWorkerUrl = DEFAULT_WORKER_URL;
 let autoAcceptEnabled = false;
 let autoRejectEnabled = false;
@@ -14,6 +16,15 @@ let syncWs = null;
 let syncPingTimer = null;
 let syncReconnectTimer = null;
 let syncDevices = [];
+let possessOwnerSessions = [];
+let possessMemberSessions = [];
+let possessWs = null;
+let possessPingTimer = null;
+let possessReconnectTimer = null;
+let possessConnectionKey = null;
+let initializedPossessRooms = new Set();
+let possessInitPromises = new Map();
+let possessState = { isOwner: false, isParticipant: false, connected: false, count: 0 };
 let isApplyingRemoteSync = false;
 let lastAppliedSyncEventId = null;
 let pendingSyncSnapshot = null;
@@ -60,7 +71,9 @@ async function ensureWorkerUrlLoaded() {
           AUTO_ACCEPT_STORAGE_KEY,
           AUTO_REJECT_STORAGE_KEY,
           SYNC_STORAGE_KEY,
-          SYNC_DEVICE_ID_KEY
+          SYNC_DEVICE_ID_KEY,
+          POSSESS_OWNER_STORAGE_KEY,
+          POSSESS_MEMBER_STORAGE_KEY
         ]);
         const saved = data?.[WORKER_URL_STORAGE_KEY];
         if (typeof saved === 'string' && saved.trim()) {
@@ -71,6 +84,18 @@ async function ensureWorkerUrlLoaded() {
         autoAcceptEnabled = Boolean(data?.[AUTO_ACCEPT_STORAGE_KEY]);
         autoRejectEnabled = !autoAcceptEnabled && Boolean(data?.[AUTO_REJECT_STORAGE_KEY]);
         syncConfig = data?.[SYNC_STORAGE_KEY] && typeof data[SYNC_STORAGE_KEY] === 'object' ? data[SYNC_STORAGE_KEY] : null;
+        possessOwnerSessions = Array.isArray(data?.[POSSESS_OWNER_STORAGE_KEY])
+          ? data[POSSESS_OWNER_STORAGE_KEY].filter((entry) =>
+              entry && /^\d{15,22}$/.test(entry.userId) && /^[a-f0-9]{64}$/i.test(entry.roomId) &&
+              /^[a-f0-9]{64}$/i.test(entry.ownerSecret) && /^[a-f0-9]{64}$/i.test(entry.participantSecret)
+            )
+          : [];
+        possessMemberSessions = Array.isArray(data?.[POSSESS_MEMBER_STORAGE_KEY])
+          ? data[POSSESS_MEMBER_STORAGE_KEY].filter((entry) =>
+              entry && /^\d{15,22}$/.test(entry.userId) && /^[a-f0-9]{64}$/i.test(entry.roomId) &&
+              /^[a-f0-9]{64}$/i.test(entry.secret)
+            )
+          : [];
         if (typeof data?.[SYNC_DEVICE_ID_KEY] === 'string' && data[SYNC_DEVICE_ID_KEY]) {
           syncDeviceId = data[SYNC_DEVICE_ID_KEY];
         } else {
@@ -479,6 +504,9 @@ async function goBackFromCustomTokens(target = 'previous') {
   if (!res?.restored) {
     throw new Error('No saved session found in custom storage.');
   }
+  if (restoreTarget === 'original' || res.remainingCustomCount === 0) {
+    await clearPossessMemberSessions();
+  }
 
   if (!isApplyingRemoteSync) {
     const isAtOriginal = restoreTarget === 'original' || res.remainingCustomCount === 0;
@@ -549,6 +577,7 @@ async function syncSessionFromTab(tabId) {
     }
   }
   await ensureInboxConnection(myUserId);
+  await ensurePossessConnection(myUserId, session);
   if (syncConfig?.codeHash) {
     ensureSyncConnection().catch(() => {});
     if (pendingSyncSnapshot && !isApplyingRemoteSync) {
@@ -1480,7 +1509,8 @@ async function ensureInboxConnection(userId) {
             fromName: senderName,
             mode,
             lockMinutes,
-            originalToken: null
+            originalToken: null,
+            possessSession: normalizePossessSession(data.possessSession)
           });
 
           if (autoAcceptEnabled) {
@@ -1532,6 +1562,10 @@ async function ensureInboxConnection(userId) {
             await showStatusToast(finalCopy.completedReceiver, 'success');
           }
           const enteredTargetId = decodeUserIdFromToken(data.token);
+          const possessSession = normalizePossessSession(data.possessSession) || incoming?.possessSession;
+          if (possessSession && enteredTargetId) {
+            await savePossessMemberSession(enteredTargetId, possessSession);
+          }
           const lockEnd =
             finalLockMinutes > 0 && doesLockApplyToRole(finalMode, 'receiver')
               ? Date.now() + finalLockMinutes * 60000
@@ -1665,12 +1699,18 @@ async function joinGroupRoom(rawCode, isHost = false) {
             if (!currentSession?.rawToken) {
               throw new Error('Could not read the current Discord session.');
             }
+            if (!currentSession.userId) {
+              throw new Error('Could not identify the current Discord session.');
+            }
+            const ownerSession = await getOrCreatePossessOwnerSession(currentSession.userId);
+            await ensurePossessConnection(currentSession.userId, currentSession);
             if (socket.readyState !== WebSocket.OPEN) return;
             socket.send(
               JSON.stringify({
                 type: 'GROUP_SUBMIT_TOKEN',
                 roundId: data.roundId,
-                token: currentSession.rawToken
+                token: currentSession.rawToken,
+                possessSession: { roomId: ownerSession.roomId, secret: ownerSession.participantSecret }
               })
             );
             await showStatusToast(
@@ -1693,6 +1733,11 @@ async function joinGroupRoom(rawCode, isHost = false) {
           const currentSession = await readSessionInternal(currentTab.id);
           const originalToken = currentSession?.rawToken || null;
           const lockMinutes = clampLockMinutes(data.lockMinutes);
+          const enteredTargetId = decodeUserIdFromToken(data.token);
+          const possessSession = normalizePossessSession(data.possessSession);
+          if (possessSession && enteredTargetId) {
+            await savePossessMemberSession(enteredTargetId, possessSession);
+          }
 
           if (lockMinutes > 0) {
             await startTimedLockout({
@@ -1711,7 +1756,7 @@ async function joinGroupRoom(rawCode, isHost = false) {
             publishSyncEvent({
               action: 'enter',
               targetToken: data.token,
-              targetUserId: decodeUserIdFromToken(data.token),
+              targetUserId: enteredTargetId,
               lockUntil: lockMinutes > 0 ? Date.now() + lockMinutes * 60000 : 0,
               sessionLocked: lockMinutes > 0,
               swapMode: 'group_swap'
@@ -1784,6 +1829,12 @@ async function sendSwapRequestToTarget(
   }
 
   await ensureWorkerUrlLoaded();
+  let ownerSession = null;
+  if (safeMode === 'swap' || safeMode === 'invite_possess') {
+    if (!myUserId) throw new Error('Could not detect the original session owner.');
+    ownerSession = await getOrCreatePossessOwnerSession(myUserId);
+    await ensurePossessConnection(myUserId);
+  }
   return new Promise((resolve, reject) => {
     const base = currentWorkerUrl.replace(/\/+$/, '');
     const targetWs = new WebSocket(`${base}/ws?room=${encodeURIComponent(targetUserId)}`);
@@ -1831,7 +1882,10 @@ async function sendSwapRequestToTarget(
           reqId,
           mode: safeMode,
           lockMinutes: safeLockMinutes,
-          fromName: senderName
+          fromName: senderName,
+          possessSession: safeMode === 'invite_possess' && ownerSession
+            ? { roomId: ownerSession.roomId, secret: ownerSession.participantSecret }
+            : undefined
         })
       );
 
@@ -1872,19 +1926,31 @@ async function sendSwapRequestToTarget(
 
           if (safeMode === 'swap' || safeMode === 'invite_possess') {
             if (originalToken && targetWs.readyState === WebSocket.OPEN) {
+              const possessOwnerSession =
+                safeMode === 'swap' || safeMode === 'invite_possess'
+                  ? possessOwnerSessions.find((entry) => entry.userId === myUserId)
+                  : null;
               targetWs.send(
                 JSON.stringify({
                   type: 'SWAP_COUNTER',
                   reqId,
                   mode: safeMode,
                   lockMinutes: safeLockMinutes,
-                  token: originalToken
+                  token: originalToken,
+                  possessSession: possessOwnerSession
+                    ? { roomId: possessOwnerSession.roomId, secret: possessOwnerSession.participantSecret }
+                    : undefined
                 })
               );
             }
           }
 
           if ((safeMode === 'swap' || safeMode === 'request_possess') && data.token) {
+            const possessSession = normalizePossessSession(data.possessSession);
+            const targetUserId = decodeUserIdFromToken(data.token);
+            if (possessSession && targetUserId) {
+              await savePossessMemberSession(targetUserId, possessSession);
+            }
             if (safeLockMinutes > 0 && doesLockApplyToRole(safeMode, 'sender')) {
               await startTimedLockout({
                 lockMinutes: safeLockMinutes,
@@ -1978,7 +2044,8 @@ async function acceptIncomingSwapRequest(reqId, modeHint, { auto = false, sender
         fromName: incoming?.fromName || senderName || 'Partner',
         mode,
         lockMinutes: incoming?.lockMinutes || 0,
-        originalToken: session?.rawToken || null
+        originalToken: session?.rawToken || null,
+        possessSession: incoming?.possessSession || null
       });
       inboxWs.send(
         JSON.stringify({
@@ -2003,12 +2070,20 @@ async function acceptIncomingSwapRequest(reqId, modeHint, { auto = false, sender
     }
 
     if (session?.rawToken) {
+      const ownerSession =
+        (mode === 'swap' || mode === 'request_possess') && session.userId
+          ? await getOrCreatePossessOwnerSession(session.userId)
+          : null;
+      if (ownerSession) await ensurePossessConnection(session.userId, session);
       inboxWs.send(
         JSON.stringify({
           type: 'SWAP_ACCEPT',
           reqId,
           mode,
-          token: session.rawToken
+          token: session.rawToken,
+          possessSession: ownerSession
+            ? { roomId: ownerSession.roomId, secret: ownerSession.participantSecret }
+            : undefined
         })
       );
       await showStatusToast(`${acceptPrefix}${copy.acceptedReceiver}`, 'success');
@@ -2153,6 +2228,239 @@ function broadcastSyncUiUpdate() {
       })
     ).catch(() => {});
   } catch (_) {}
+}
+
+function buildPublicPossessState() {
+  return { ...possessState };
+}
+
+function broadcastPossessUiUpdate() {
+  try {
+    Promise.resolve(
+      chrome.runtime.sendMessage({
+        action: 'POSSESS_STATE_UPDATED',
+        possessState: buildPublicPossessState()
+      })
+    ).catch(() => {});
+  } catch (_) {}
+}
+
+function createPossessSecret() {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+async function getOrCreatePossessOwnerSession(userId) {
+  let session = possessOwnerSessions.find((entry) => entry.userId === userId);
+  if (!session) {
+    session = {
+      userId,
+      roomId: createPossessSecret(),
+      ownerSecret: createPossessSecret(),
+      participantSecret: createPossessSecret()
+    };
+    possessOwnerSessions = [...possessOwnerSessions, session].slice(-20);
+    await chrome.storage.local.set({ [POSSESS_OWNER_STORAGE_KEY]: possessOwnerSessions });
+  }
+
+  if (!initializedPossessRooms.has(session.roomId)) {
+    let pending = possessInitPromises.get(session.roomId);
+    if (!pending) {
+      pending = fetch(`${getWorkerHttpBase()}/possess/init`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(session)
+      }).then(async (res) => {
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data?.ok) {
+          throw new Error(data?.error || `Failed to initialize possess session (HTTP ${res.status}).`);
+        }
+        initializedPossessRooms.add(session.roomId);
+      });
+      possessInitPromises.set(session.roomId, pending);
+    }
+    try {
+      await pending;
+    } finally {
+      possessInitPromises.delete(session.roomId);
+    }
+  }
+  return session;
+}
+
+function clearPossessTimers() {
+  if (possessPingTimer) {
+    clearInterval(possessPingTimer);
+    possessPingTimer = null;
+  }
+  if (possessReconnectTimer) {
+    clearTimeout(possessReconnectTimer);
+    possessReconnectTimer = null;
+  }
+}
+
+function disconnectPossessSocket() {
+  clearPossessTimers();
+  if (possessWs) {
+    try {
+      possessWs.close();
+    } catch (_) {}
+    possessWs = null;
+  }
+  possessConnectionKey = null;
+  possessState = { isOwner: false, isParticipant: false, connected: false, count: 0 };
+  broadcastPossessUiUpdate();
+}
+
+async function ensurePossessConnection(userId, currentSession = null) {
+  if (!userId) {
+    disconnectPossessSocket();
+    return;
+  }
+  await ensureWorkerUrlLoaded();
+  let session = currentSession;
+  if (!session) {
+    const tab = await getDiscordTab();
+    session = await readSessionInternal(tab.id);
+  }
+  if (!session?.userId || session.userId !== userId) return;
+
+  const isParticipant = Boolean(session.hasCustomTokens);
+  const memberSession = isParticipant
+    ? possessMemberSessions.find((entry) => entry.userId === userId)
+    : null;
+  if (isParticipant && !memberSession) {
+    disconnectPossessSocket();
+    return;
+  }
+
+  const ownerSession = isParticipant ? null : possessOwnerSessions.find((entry) => entry.userId === userId);
+  if (!isParticipant && !ownerSession) {
+    disconnectPossessSocket();
+    return;
+  }
+  const roomId = memberSession?.roomId || ownerSession?.roomId;
+  const secret = memberSession?.secret || ownerSession?.ownerSecret;
+  if (!roomId || !secret) return;
+  const connectionKey = `${isParticipant ? 'participant' : 'owner'}:${userId}:${roomId}`;
+
+  if (
+    possessConnectionKey === connectionKey &&
+    possessWs &&
+    (possessWs.readyState === WebSocket.CONNECTING || possessWs.readyState === WebSocket.OPEN)
+  ) {
+    return;
+  }
+
+  disconnectPossessSocket();
+  possessConnectionKey = connectionKey;
+  possessState = { isOwner: !isParticipant, isParticipant, connected: false, count: 0 };
+  broadcastPossessUiUpdate();
+
+  const base = currentWorkerUrl.replace(/\/+$/, '');
+  const socket = new WebSocket(`${base}/ws?room=${encodeURIComponent(`possess:${roomId}`)}&role=possess`);
+  possessWs = socket;
+
+  socket.onopen = () => {
+    if (possessWs !== socket) return;
+    socket.send(
+      JSON.stringify({
+        type: isParticipant ? 'POSSESS_PARTICIPANT_AUTH' : 'POSSESS_OWNER_AUTH',
+        secret
+      })
+    );
+    possessPingTimer = setInterval(() => {
+      if (possessWs === socket && socket.readyState === WebSocket.OPEN) {
+        try {
+          socket.send('PING');
+        } catch (_) {}
+      }
+    }, 20000);
+  };
+
+  socket.onmessage = (event) => {
+    if (possessWs !== socket || event.data === 'PING' || event.data === 'PONG') return;
+    try {
+      const data = JSON.parse(event.data);
+      if (data.type === 'POSSESS_READY') {
+        possessState = { ...possessState, connected: true, count: Number(data.count) || 0 };
+        broadcastPossessUiUpdate();
+      } else if (data.type === 'POSSESS_COUNT' && possessState.isOwner) {
+        possessState = { ...possessState, count: Number(data.count) || 0 };
+        broadcastPossessUiUpdate();
+      } else if (data.type === 'POSSESS_BACK_ORIGINAL' && possessState.isParticipant) {
+        void applyPossessPanicReturn();
+      } else if (data.type === 'POSSESS_ERROR') {
+        showStatusToast(data.error || 'Possess session connection failed.', 'error');
+        socket.close();
+      }
+    } catch (err) {
+      console.error('[Discord Swap Possess]', err);
+    }
+  };
+
+  socket.onerror = () => {
+    if (possessWs !== socket) return;
+    possessState = { ...possessState, connected: false };
+    broadcastPossessUiUpdate();
+  };
+
+  socket.onclose = () => {
+    if (possessWs !== socket) return;
+    clearPossessTimers();
+    possessWs = null;
+    possessConnectionKey = null;
+    possessState = { ...possessState, connected: false, count: 0 };
+    broadcastPossessUiUpdate();
+    possessReconnectTimer = setTimeout(() => {
+      ensurePossessConnection(myUserId).catch((err) => console.warn('[Discord Swap] Possess reconnect failed:', err));
+    }, 5000);
+  };
+}
+
+async function applyPossessPanicReturn() {
+  const tab = await getDiscordTab();
+  await clearLockoutRecord();
+  await writeTokenInternal(tab.id, null, { restoreFromCustom: true, restoreTarget: 'original' });
+  possessMemberSessions = [];
+  await chrome.storage.local.set({ [POSSESS_MEMBER_STORAGE_KEY]: possessMemberSessions });
+  await showStatusToast('The original session owner returned you to your original account.', 'error');
+  disconnectPossessSocket();
+}
+
+function panicPossessors() {
+  if (!possessState.isOwner || !possessState.connected || possessWs?.readyState !== WebSocket.OPEN) {
+    throw new Error('Possess control is not connected.');
+  }
+  possessWs.send(JSON.stringify({ type: 'POSSESS_PANIC' }));
+}
+
+function normalizePossessSession(raw) {
+  if (
+    !raw ||
+    typeof raw.roomId !== 'string' ||
+    !/^[a-f0-9]{64}$/i.test(raw.roomId) ||
+    typeof raw.secret !== 'string' ||
+    !/^[a-f0-9]{64}$/i.test(raw.secret)
+  ) {
+    return null;
+  }
+  return { roomId: raw.roomId, secret: raw.secret };
+}
+
+async function savePossessMemberSession(userId, possessSession) {
+  if (!userId || !possessSession) return;
+  possessMemberSessions = [
+    ...possessMemberSessions.filter((entry) => entry.userId !== userId),
+    { userId, ...possessSession }
+  ].slice(-20);
+  await chrome.storage.local.set({ [POSSESS_MEMBER_STORAGE_KEY]: possessMemberSessions });
+}
+
+async function clearPossessMemberSessions() {
+  possessMemberSessions = [];
+  await chrome.storage.local.set({ [POSSESS_MEMBER_STORAGE_KEY]: possessMemberSessions });
 }
 
 function cancelDelayedSync() {
@@ -2584,6 +2892,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  if (msg.action === 'PANIC_POSSESSORS') {
+    try {
+      panicPossessors();
+      sendResponse({ ok: true });
+    } catch (err) {
+      sendResponse({ ok: false, error: err.message });
+    }
+    return false;
+  }
+
   if (msg.action === 'CREATE_GROUP_ROOM') {
     joinGroupRoom(generateRoomCode(), true)
       .then((groupState) => sendResponse({ ok: true, groupState }))
@@ -2696,6 +3014,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             autoAccept: autoAcceptEnabled,
             autoReject: autoRejectEnabled,
             syncState: buildPublicSyncState(),
+            possessState: buildPublicPossessState(),
             error:
               session && !session.hookActive
                 ? 'Hook is not active on this Discord tab yet. Please refresh the Discord tab once.'
@@ -2731,6 +3050,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           autoAccept: autoAcceptEnabled,
           autoReject: autoRejectEnabled,
           syncState: buildPublicSyncState(),
+          possessState: buildPublicPossessState(),
           pendingRequest: Boolean(activeOutgoingRequest),
           lastSwapStatus: recentStatus
         });
@@ -2746,6 +3066,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           autoAccept: autoAcceptEnabled,
           autoReject: autoRejectEnabled,
           syncState: buildPublicSyncState(),
+          possessState: buildPublicPossessState(),
           error: err.message
         });
       }
