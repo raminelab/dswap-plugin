@@ -1266,6 +1266,7 @@ async function showAcceptanceModal(reqId, fromName, mode = 'swap', lockMinutes =
   const copy = getModeCopy(mode);
   const titleText = copy.modalTitle(fromName);
   const bodyHtml = copy.modalBody;
+  const notificationSoundUrl = chrome.runtime.getURL('discord-notification.mp3');
   const mins = clampLockMinutes(lockMinutes);
   let lockNotice = '';
   if (mins > 0) {
@@ -1277,8 +1278,26 @@ async function showAcceptanceModal(reqId, fromName, mode = 'swap', lockMinutes =
 
   await chrome.scripting.executeScript({
     target: { tabId: tab.id },
-    args: [reqId, fromName, mode, titleText, bodyHtml, lockNotice, Math.floor(SWAP_TIMEOUT_MS / 1000)],
-    func: (id, senderName, reqMode, modalTitleText, modalBodyHtml, modalLockNotice, timeoutSeconds) => {
+    args: [
+      reqId,
+      fromName,
+      mode,
+      titleText,
+      bodyHtml,
+      lockNotice,
+      Math.floor(SWAP_TIMEOUT_MS / 1000),
+      notificationSoundUrl
+    ],
+    func: (
+      id,
+      senderName,
+      reqMode,
+      modalTitleText,
+      modalBodyHtml,
+      modalLockNotice,
+      timeoutSeconds,
+      soundUrl
+    ) => {
       const existing = document.getElementById('dswap-acceptance-modal');
       if (existing) existing.remove();
 
@@ -1336,6 +1355,12 @@ async function showAcceptanceModal(reqId, fromName, mode = 'swap', lockMinutes =
 
       overlay.appendChild(card);
       document.body.appendChild(overlay);
+
+      const notificationSound = new Audio(soundUrl);
+      notificationSound.volume = 0.7;
+      notificationSound.play().catch(() => {
+        console.warn('[DiscordSwap] Incoming notification sound was blocked by browser autoplay policy.');
+      });
 
       const countdownId = setInterval(() => {
         if (!document.contains(overlay)) {

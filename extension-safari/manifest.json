@@ -33,5 +33,11 @@
   },
   "action": {
     "default_popup": "popup.html"
-  }
+  },
+  "web_accessible_resources": [
+    {
+      "resources": ["discord-notification.mp3"],
+      "matches": ["https://discord.com/*"]
+    }
+  ]
 }

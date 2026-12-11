@@ -24,6 +24,7 @@ import {
 import type { PersistedPluginState } from "./types";
 import { ValencedSwapTransport } from "./transport";
 import { DiscordSwapPage, openIncomingSwapAlert } from "./ui";
+import { playIncomingNotificationSound } from "./notification";
 
 const SETTINGS_ITEM_KEY = "DISCORD_SWAP_PANEL";
 
@@ -151,6 +152,7 @@ export default plugin<{ jsonStorage: PersistedPluginState }>({
         );
 
         transport.setIncomingModalHandler(req => {
+            playIncomingNotificationSound();
             openIncomingSwapAlert(transport, req);
         });
 

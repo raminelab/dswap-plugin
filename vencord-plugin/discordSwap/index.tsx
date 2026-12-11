@@ -8,6 +8,7 @@ import definePlugin, { OptionType } from "@utils/types";
 import { ChannelStore, React, SelectedChannelStore, UserStore } from "@webpack/common";
 
 import { IncomingRequestModal, SwapDashboardModal } from "./modals";
+import { playIncomingNotificationSound } from "./notification";
 import {
     formatUserLabel,
     getActiveIdentity,
@@ -293,6 +294,7 @@ export default definePlugin({
 
         transport.setIncomingModalHandler(req => {
             if (settings.store.autoOpenIncomingModal) {
+                playIncomingNotificationSound();
                 openIncomingModal(req);
             }
         });
