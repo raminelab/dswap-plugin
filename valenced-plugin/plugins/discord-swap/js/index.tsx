@@ -2,6 +2,7 @@ import "@valenced/plugins/types";
 import "@valenced/json-storage/types";
 import { lookupModule } from "@valenced/modules/finders";
 import { withProps } from "@valenced/modules/finders/filters";
+import { reloadApp } from "@valenced/modules/native/app";
 import { RootNavigationRef } from "@valenced/discord/modules/main_tabs_v2";
 import { addSettingsItemToSection, onSettingsModulesLoaded, registerSettingsItem } from "@valenced/discord/modules/settings";
 import { registerChatBarSwapButton } from "./chatButton";
@@ -52,7 +53,11 @@ export default plugin<{ jsonStorage: PersistedPluginState }>({
             }
             return transport.performLocalGoBackOriginal();
         });
-        setInvalidTokenReturnHandler(() => transport.performLocalGoBackOriginal());
+        setInvalidTokenReturnHandler(async () => {
+            const result = await transport.performLocalGoBackOriginal();
+            if (result.ok) reloadApp();
+            return result;
+        });
         installProtectionHooks();
         api.cleanup(
             registerChatBarSwapButton(() => {

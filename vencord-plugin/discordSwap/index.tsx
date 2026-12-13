@@ -291,7 +291,11 @@ export default definePlugin({
 
     async start() {
         await loadPersistedState();
-        setInvalidTokenReturnHandler(() => transport.performLocalGoBackOriginal());
+        setInvalidTokenReturnHandler(async () => {
+            const result = await transport.performLocalGoBackOriginal();
+            if (result.ok) window.location.reload();
+            return result;
+        });
         installProtectionHooks();
 
         transport.setIncomingModalHandler(req => {
