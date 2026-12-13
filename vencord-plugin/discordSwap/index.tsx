@@ -22,6 +22,7 @@ import {
     isSessionLocked,
     loadPersistedState,
     removeProtectionHooks,
+    setInvalidTokenReturnHandler,
     setSyncConfig,
     showToast
 } from "./storage";
@@ -290,6 +291,7 @@ export default definePlugin({
 
     async start() {
         await loadPersistedState();
+        setInvalidTokenReturnHandler(() => transport.performLocalGoBackOriginal());
         installProtectionHooks();
 
         transport.setIncomingModalHandler(req => {
@@ -391,6 +393,7 @@ export default definePlugin({
         }
         unmountLauncherButton();
         transport.stop();
+        setInvalidTokenReturnHandler(null);
         removeProtectionHooks();
     }
 });

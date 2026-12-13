@@ -129,6 +129,21 @@
     }
   }
 
+  const invalidTokenCloseHandlers = new WeakMap();
+  const origWebSocketAddEventListener = WebSocket.prototype.addEventListener;
+  WebSocket.prototype.addEventListener = function (type, listener, options) {
+    if (type === 'close' && !invalidTokenCloseHandlers.has(this)) {
+      const onClose = (event) => {
+        if (event?.code === 4004 && hasSwappedSession()) {
+          window.dispatchEvent(new CustomEvent('dswap-invalid-token'));
+        }
+      };
+      invalidTokenCloseHandlers.set(this, onClose);
+      origWebSocketAddEventListener.call(this, 'close', onClose);
+    }
+    return origWebSocketAddEventListener.call(this, type, listener, options);
+  };
+
   function ensureProtectionStyleTag() {
     if (document.getElementById('dswap-lock-style')) return;
     const target = document.head || document.documentElement;

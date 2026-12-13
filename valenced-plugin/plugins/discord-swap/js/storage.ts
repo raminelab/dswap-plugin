@@ -50,6 +50,8 @@ let internalTokenSwitchUntil = 0;
 let inFlightSwitchToken: string | null = null;
 let logoutReturnInProgress = false;
 let logoutReturnHandler: (() => Promise<{ ok: boolean; error?: string }>) | null = null;
+let invalidTokenReturnInProgress = false;
+let invalidTokenReturnHandler: (() => Promise<{ ok: boolean; error?: string }>) | null = null;
 const LOGOUT_API_REGEX = /\/api\/(?:v\d+\/)?auth\/logout\b/i;
 const PROTECTION_STYLE_ID = "dswap-protection-style";
 const PROTECTED_ITEM_ATTR = "data-dswap-protected-item";
@@ -79,6 +81,12 @@ export function bindJsonStorage(storage: JsonStorage<PersistedPluginState>): voi
 
 export function setLogoutReturnHandler(handler: () => Promise<{ ok: boolean; error?: string }>): void {
     logoutReturnHandler = handler;
+}
+
+export function setInvalidTokenReturnHandler(
+    handler: (() => Promise<{ ok: boolean; error?: string }>) | null
+): void {
+    invalidTokenReturnHandler = handler;
 }
 
 export function isInternalTokenSwitchActive(): boolean {
@@ -653,6 +661,25 @@ async function returnToOriginalFromLogout(): Promise<boolean> {
     }
 }
 
+async function returnToOriginalAfterInvalidToken(): Promise<void> {
+    if (invalidTokenReturnInProgress || !invalidTokenReturnHandler) return;
+
+    invalidTokenReturnInProgress = true;
+    try {
+        const result = await invalidTokenReturnHandler();
+        if (!result.ok) {
+            showToast(result.error || "Failed to return to your original session.", "failure");
+        }
+    } catch (error) {
+        showToast(
+            `Failed to return to your original session: ${error instanceof Error ? error.message : String(error)}`,
+            "failure"
+        );
+    } finally {
+        invalidTokenReturnInProgress = false;
+    }
+}
+
 export async function forceStopSwap(): Promise<{
     ok: boolean;
     cooldownRemainingMs: number;
@@ -1070,9 +1097,10 @@ export function installProtectionHooks(): void {
         onFluxEventDispatched<{ code?: number }>("CONNECTION_CLOSED", payload => {
             if (payload?.code === 4004 && (isSwappedSession() || isInternalTokenSwitchActive())) {
                 showToast(
-                    "Discord rejected swapped token (Gateway 4004) — session invalidated by Discord.",
+                    "Discord rejected the swapped token (Gateway 4004). Returning to your original account...",
                     "failure"
                 );
+                void returnToOriginalAfterInvalidToken();
             }
             return payload;
         })

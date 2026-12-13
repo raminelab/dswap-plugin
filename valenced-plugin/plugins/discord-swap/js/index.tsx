@@ -17,6 +17,7 @@ import {
     isSessionLocked,
     loadPersistedState,
     removeProtectionHooks,
+    setInvalidTokenReturnHandler,
     setLogoutReturnHandler,
     setSyncConfig,
     showToast
@@ -51,6 +52,7 @@ export default plugin<{ jsonStorage: PersistedPluginState }>({
             }
             return transport.performLocalGoBackOriginal();
         });
+        setInvalidTokenReturnHandler(() => transport.performLocalGoBackOriginal());
         installProtectionHooks();
         api.cleanup(
             registerChatBarSwapButton(() => {
@@ -257,6 +259,7 @@ export default plugin<{ jsonStorage: PersistedPluginState }>({
         autoDisconnectingSync = false;
         accountMismatchTicks = 0;
         transport.stop();
+        setInvalidTokenReturnHandler(null);
         removeProtectionHooks();
         transport.emitChange();
     },

@@ -38,6 +38,7 @@ let syncDelayTimer = null;
 let syncDelaySeq = 0;
 let scheduledSyncRev = 0;
 let workerUrlLoadPromise = null;
+let invalidTokenReturnInProgress = false;
 
 function normalizeWorkerUrl(rawUrl) {
   let trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
@@ -552,6 +553,22 @@ async function goBackFromCustomTokens(target = 'previous') {
     timestamp: Date.now()
   };
   return { ok: true, hasCustomTokens: res.remainingCustomCount > 0 };
+}
+
+async function returnToOriginalAfterInvalidToken() {
+  if (invalidTokenReturnInProgress) return;
+  invalidTokenReturnInProgress = true;
+  try {
+    await showStatusToast(
+      'Discord rejected the swapped token (Gateway 4004). Returning to your original account...',
+      'error'
+    );
+    await goBackFromCustomTokens('original');
+  } catch (err) {
+    await showStatusToast(`Failed to return to your original account: ${err.message}`, 'error');
+  } finally {
+    invalidTokenReturnInProgress = false;
+  }
 }
 
 async function syncSessionFromTab(tabId) {
@@ -2945,6 +2962,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         syncSessionFromTab(tabId).catch(() => {});
       }, 300);
     }
+    return false;
+  }
+
+  if (msg.action === 'INVALID_TOKEN_RETURN_ORIGINAL') {
+    void returnToOriginalAfterInvalidToken();
     return false;
   }
 

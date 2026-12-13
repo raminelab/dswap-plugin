@@ -31,6 +31,12 @@ window.addEventListener('dswap-token-changed', () => {
   } catch (_) {}
 });
 
+window.addEventListener('dswap-invalid-token', () => {
+  try {
+    Promise.resolve(chrome.runtime.sendMessage({ action: 'INVALID_TOKEN_RETURN_ORIGINAL' })).catch(() => {});
+  } catch (_) {}
+});
+
 let lastLockNoticeAt = 0;
 window.addEventListener('dswap-lock-blocked', (ev) => {
   const now = Date.now();

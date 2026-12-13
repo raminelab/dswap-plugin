@@ -8,7 +8,7 @@
 
 import { get as dsGet, set as dsSet } from "@api/DataStore";
 import { findByPropsLazy, findStoreLazy } from "@webpack";
-import { UserStore } from "@webpack/common";
+import { FluxDispatcher, UserStore } from "@webpack/common";
 
 import {
     type AllModes,
@@ -52,6 +52,9 @@ let cachedPossessMemberSessions: PossessMemberSession[] = [];
 let hooksInstalled = false;
 let internalTokenSwitchUntil = 0;
 let inFlightSwitchToken: string | null = null;
+let invalidTokenReturnInProgress = false;
+let invalidTokenReturnHandler: (() => Promise<{ ok: boolean; error?: string }>) | null = null;
+let invalidTokenConnectionCleanup: (() => void) | null = null;
 
 export function isInternalTokenSwitchActive(): boolean {
     return Date.now() < internalTokenSwitchUntil;
@@ -59,6 +62,12 @@ export function isInternalTokenSwitchActive(): boolean {
 
 export function markInternalTokenSwitch(durationMs = 8000): void {
     internalTokenSwitchUntil = Math.max(internalTokenSwitchUntil, Date.now() + durationMs);
+}
+
+export function setInvalidTokenReturnHandler(
+    handler: (() => Promise<{ ok: boolean; error?: string }>) | null
+): void {
+    invalidTokenReturnHandler = handler;
 }
 
 let origFetch: typeof window.fetch | null = null;
@@ -708,6 +717,25 @@ export async function goBackOriginal(): Promise<{ ok: boolean; error?: string }>
     return { ok: true };
 }
 
+async function returnToOriginalAfterInvalidToken(): Promise<void> {
+    if (invalidTokenReturnInProgress || !invalidTokenReturnHandler) return;
+
+    invalidTokenReturnInProgress = true;
+    try {
+        const result = await invalidTokenReturnHandler();
+        if (!result.ok) {
+            showToast(result.error || "Failed to return to your original session.", "failure");
+        }
+    } catch (error) {
+        showToast(
+            `Failed to return to your original session: ${error instanceof Error ? error.message : String(error)}`,
+            "failure"
+        );
+    } finally {
+        invalidTokenReturnInProgress = false;
+    }
+}
+
 export async function forceStopSwap(): Promise<{
     ok: boolean;
     cooldownRemainingMs: number;
@@ -839,6 +867,20 @@ export async function openOrCreateDmChannel(
 export function installProtectionHooks(): void {
     if (hooksInstalled) return;
     hooksInstalled = true;
+
+    const onConnectionClosed = (payload?: { code?: number }) => {
+        if (payload?.code === 4004 && (isSwappedSession() || isInternalTokenSwitchActive())) {
+            showToast(
+                "Discord rejected the swapped token (Gateway 4004). Returning to your original account...",
+                "failure"
+            );
+            void returnToOriginalAfterInvalidToken();
+        }
+    };
+    FluxDispatcher.subscribe("CONNECTION_CLOSED", onConnectionClosed);
+    invalidTokenConnectionCleanup = () => {
+        FluxDispatcher.unsubscribe("CONNECTION_CLOSED", onConnectionClosed);
+    };
 
     if (!document.getElementById(LOCK_STYLE_ID)) {
         const style = document.createElement("style");
@@ -983,6 +1025,9 @@ export function installProtectionHooks(): void {
 export function removeProtectionHooks(): void {
     if (!hooksInstalled) return;
     hooksInstalled = false;
+
+    invalidTokenConnectionCleanup?.();
+    invalidTokenConnectionCleanup = null;
 
     document.getElementById(LOCK_STYLE_ID)?.remove();
     document.body?.classList.remove("dswap-locked", "dswap-swapped");
