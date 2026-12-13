@@ -31,6 +31,10 @@ window.addEventListener('dswap-token-changed', () => {
   } catch (_) {}
 });
 
+try {
+  Promise.resolve(chrome.runtime.sendMessage({ action: 'SESSION_CHANGED' })).catch(() => {});
+} catch (_) {}
+
 window.addEventListener('dswap-invalid-token', () => {
   try {
     Promise.resolve(chrome.runtime.sendMessage({ action: 'INVALID_TOKEN_RETURN_ORIGINAL' })).catch(() => {});

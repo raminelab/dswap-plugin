@@ -656,14 +656,13 @@ export function DiscordSwapDashboard({ transport }: { transport: ValencedSwapTra
     };
 
     const openPossessPanicModal = () => {
-        const count = snap.possessState.count;
-        if (!snap.possessState.isOwner || !snap.possessState.connected || count < 1) return;
+        if (!snap.possessState.isOwner || !snap.possessState.connected) return;
         const alertKey = `dswap-possess-panic-${Date.now()}`;
         AlertActionCreators.openAlert(
             alertKey,
             <AlertModal
                 title="Return all possess users?"
-                content={`This will force ${count} active user${count === 1 ? "" : "s"} of your session back to their original Discord account.`}
+                content="All participants in this installation's private possession room will return to their original accounts. Offline participants will return when they reconnect."
                 actions={
                     <>
                         <AlertActionButton
@@ -673,7 +672,7 @@ export function DiscordSwapDashboard({ transport }: { transport: ValencedSwapTra
                                 AlertActionCreators.dismissAlert(alertKey);
                                 void transport
                                     .panicPossessors()
-                                    .then(() => showStatus("Panic signal sent. Possess users are returning to their original sessions.", "info"))
+                                    .then(() => showStatus("Panic confirmed. Offline users will return to their original sessions when they reconnect.", "info"))
                                     .catch(err =>
                                         showStatus(`Error: ${(err as Error)?.message || "Failed to return possess users."}`, "error")
                                     );
@@ -1415,7 +1414,7 @@ export function DiscordSwapDashboard({ transport }: { transport: ValencedSwapTra
                             <ExtButton
                                 variant="danger"
                                 text="Panic: Back all"
-                                disabled={!snap.possessState.connected || snap.possessState.count === 0 || busyAction}
+                                disabled={!snap.possessState.connected || busyAction}
                                 onPress={openPossessPanicModal}
                             />
                         </View>

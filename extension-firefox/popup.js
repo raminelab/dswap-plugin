@@ -354,8 +354,7 @@ function renderGoBackButton() {
 function renderPossessControl() {
   possessControlPanel.style.display = possessState.isOwner ? 'block' : 'none';
   possessCount.textContent = possessState.connected ? String(possessState.count) : '…';
-  possessPanicBtn.disabled =
-    !possessState.connected || possessState.count === 0;
+  possessPanicBtn.disabled = !possessState.connected;
 }
 
 function updateActionButtonsState() {
@@ -516,11 +515,11 @@ function openGroupStartModal() {
 }
 
 function openPossessPanicModal() {
-  if (!possessState.isOwner || !possessState.connected || possessState.count < 1) return;
+  if (!possessState.isOwner || !possessState.connected) return;
   confirmKind = 'possess_panic';
   confirmTitle.textContent = 'Return all possess users?';
   confirmDesc.textContent =
-    `This will force ${possessState.count} active user${possessState.count === 1 ? '' : 's'} of your session back to their original Discord account.`;
+    "All participants in this installation's private possession room will return to their original accounts. Offline participants will return when they reconnect.";
   confirmSwapBtn.textContent = 'Panic: Back all';
   confirmSwapBtn.className = 'btn btn-danger';
   setConfirmModalOpen(true);
@@ -752,7 +751,7 @@ confirmSwapBtn.addEventListener('click', async () => {
     try {
       const res = await chrome.runtime.sendMessage({ action: 'PANIC_POSSESSORS' });
       if (!res?.ok) throw new Error(res?.error || 'Failed to return possess users.');
-      showStatus('Panic signal sent. Possess users are returning to their original sessions.', 'info');
+      showStatus('Panic confirmed. Offline users will return to their original sessions when they reconnect.', 'info');
     } catch (err) {
       showStatus(`Error: ${err.message}`, 'error');
     }

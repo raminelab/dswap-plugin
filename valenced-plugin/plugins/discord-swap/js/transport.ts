@@ -99,6 +99,7 @@ export class ValencedSwapTransport {
     private possessWs: WebSocket | null = null;
     private possessPingTimer: ReturnType<typeof setInterval> | null = null;
     private possessReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    private pendingPossessPanic: (() => void) | null = null;
     private possessConnectionKey: string | null = null;
     private initializedPossessRooms = new Set<string>();
     private possessInitPromises = new Map<string, Promise<void>>();
@@ -1176,6 +1177,18 @@ export class ValencedSwapTransport {
         return session;
     }
 
+    private async rotatePossessOwnerSession(userId: string): Promise<void> {
+        await savePossessOwnerSession({
+            userId,
+            roomId: this.createPossessSecret(),
+            ownerSecret: this.createPossessSecret(),
+            participantSecret: this.createPossessSecret()
+        });
+        await this.getOrCreatePossessOwnerSession(userId);
+        this.disconnectPossessSocket();
+        await this.ensurePossessConnected();
+    }
+
     private clearPossessTimers(): void {
         if (this.possessPingTimer) {
             clearInterval(this.possessPingTimer);
@@ -1279,7 +1292,20 @@ export class ValencedSwapTransport {
                 this.possessState = { ...this.possessState, count: Number(data.count) || 0 };
                 this.emitChange();
             } else if (data.type === "POSSESS_BACK_ORIGINAL" && this.possessState.isParticipant) {
-                void this.applyPossessPanicReturn();
+                void this.applyPossessPanicReturn().catch(error =>
+                    showToast(`Failed to return to your original session: ${(error as Error)?.message || String(error)}`, "failure")
+                );
+            } else if (data.type === "POSSESS_SESSION_REVOKED" && this.possessState.isOwner) {
+                const userId = getActiveIdentity().userId;
+                if (userId) {
+                    void this.rotatePossessOwnerSession(userId).catch(error =>
+                        showToast(`Failed to refresh the revoked possess session: ${(error as Error)?.message || String(error)}`, "failure")
+                    );
+                }
+            } else if (data.type === "POSSESS_PANIC_ACK" && this.possessState.isOwner && this.pendingPossessPanic) {
+                const resolve = this.pendingPossessPanic;
+                this.pendingPossessPanic = null;
+                resolve();
             } else if (data.type === "POSSESS_ERROR") {
                 showToast(String(data.error || "Possess session connection failed."), "failure");
                 ws.close();
@@ -1317,8 +1343,8 @@ export class ValencedSwapTransport {
             lockedToken: null,
             mode: "possess"
         });
-        await clearAllSyncSessionData();
-        await clearPossessMemberSessions();
+        const result = await this.performLocalGoBackOriginal();
+        if (!result.ok) throw new Error(result.error || "Failed to return to your original session.");
         showToast("The original session owner returned you to your original account.", "failure");
         this.disconnectPossessSocket();
     }
@@ -1327,7 +1353,31 @@ export class ValencedSwapTransport {
         if (!this.possessState.isOwner || !this.possessState.connected || this.possessWs?.readyState !== WebSocket.OPEN) {
             throw new Error("Possess control is not connected.");
         }
-        this.possessWs.send(JSON.stringify({ type: "POSSESS_PANIC" }));
+        if (this.pendingPossessPanic) throw new Error("A panic request is already in progress.");
+        const userId = getActiveIdentity().userId;
+        if (!userId) throw new Error("Could not identify the original session owner.");
+        const socket = this.possessWs;
+        await new Promise<void>((resolve, reject) => {
+            let onAck = () => {};
+            const timeout = setTimeout(() => {
+                if (this.pendingPossessPanic === onAck) this.pendingPossessPanic = null;
+                reject(new Error("Worker did not confirm the panic signal."));
+            }, 10_000);
+            onAck = () => {
+                clearTimeout(timeout);
+                resolve();
+            };
+            this.pendingPossessPanic = onAck;
+            try {
+                socket.send(JSON.stringify({ type: "POSSESS_PANIC" }));
+            } catch (error) {
+                clearTimeout(timeout);
+                this.pendingPossessPanic = null;
+                reject(error);
+            }
+        });
+
+        await this.rotatePossessOwnerSession(userId);
     }
 
     private clearSyncTimers(): void {

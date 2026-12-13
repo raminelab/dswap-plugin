@@ -25,6 +25,7 @@ let syncDevices = [];
 let possessOwnerSessions = [];
 let possessMemberSessions = [];
 let possessWs = null;
+let pendingPossessPanic = null;
 let possessPingTimer = null;
 let possessReconnectTimer = null;
 let possessConnectionKey = null;
@@ -2411,7 +2412,11 @@ async function ensurePossessConnection(userId, currentSession = null) {
   await ensureWorkerUrlLoaded();
   let session = currentSession;
   if (!session) {
-    const tab = await getDiscordTab();
+    const tab = await getDiscordTab().catch(() => null);
+    if (!tab?.id) {
+      disconnectPossessSocket();
+      return;
+    }
     session = await readSessionInternal(tab.id);
   }
   if (!session?.userId || session.userId !== userId) return;
@@ -2486,7 +2491,20 @@ async function ensurePossessConnection(userId, currentSession = null) {
         possessState = { ...possessState, count: Number(data.count) || 0 };
         broadcastPossessUiUpdate();
       } else if (data.type === 'POSSESS_BACK_ORIGINAL' && possessState.isParticipant) {
-        void applyPossessPanicReturn();
+        void applyPossessPanicReturn().catch((err) => {
+          console.warn('[Discord Swap] Panic return deferred until Discord is available:', err);
+          if (possessWs === socket && socket.readyState === WebSocket.OPEN) {
+            socket.close(4000, 'PANIC_RETURN_RETRY');
+          }
+        });
+      } else if (data.type === 'POSSESS_SESSION_REVOKED' && possessState.isOwner && myUserId) {
+        void rotatePossessOwnerSession(myUserId).catch((err) => {
+          showStatusToast(`Failed to refresh the revoked possess session: ${err.message}`, 'error');
+        });
+      } else if (data.type === 'POSSESS_PANIC_ACK' && possessState.isOwner && pendingPossessPanic) {
+        const resolve = pendingPossessPanic;
+        pendingPossessPanic = null;
+        resolve();
       } else if (data.type === 'POSSESS_ERROR') {
         showStatusToast(data.error || 'Possess session connection failed.', 'error');
         socket.close();
@@ -2518,18 +2536,57 @@ async function ensurePossessConnection(userId, currentSession = null) {
 async function applyPossessPanicReturn() {
   const tab = await getDiscordTab();
   await clearLockoutRecord();
-  await writeTokenInternal(tab.id, null, { restoreFromCustom: true, restoreTarget: 'original' });
+  const result = await writeTokenInternal(tab.id, null, { restoreFromCustom: true, restoreTarget: 'original' });
+  if (!result?.restored) {
+    throw new Error('The saved original session token was not found.');
+  }
   possessMemberSessions = [];
   await chrome.storage.local.set({ [POSSESS_MEMBER_STORAGE_KEY]: possessMemberSessions });
   await showStatusToast('The original session owner returned you to your original account.', 'error');
   disconnectPossessSocket();
 }
 
-function panicPossessors() {
+async function rotatePossessOwnerSession(userId) {
+  const rotatedSession = {
+    userId,
+    roomId: createPossessSecret(),
+    ownerSecret: createPossessSecret(),
+    participantSecret: createPossessSecret()
+  };
+  possessOwnerSessions = [...possessOwnerSessions.filter((entry) => entry.userId !== userId), rotatedSession].slice(-20);
+  await chrome.storage.local.set({ [POSSESS_OWNER_STORAGE_KEY]: possessOwnerSessions });
+  await getOrCreatePossessOwnerSession(userId);
+  await ensurePossessConnection(userId);
+}
+
+async function panicPossessors() {
   if (!possessState.isOwner || !possessState.connected || possessWs?.readyState !== WebSocket.OPEN) {
     throw new Error('Possess control is not connected.');
   }
-  possessWs.send(JSON.stringify({ type: 'POSSESS_PANIC' }));
+  if (pendingPossessPanic) throw new Error('A panic request is already in progress.');
+  const userId = myUserId;
+  if (!userId) throw new Error('Could not identify the original session owner.');
+  const socket = possessWs;
+  await new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => {
+      if (pendingPossessPanic === onAck) pendingPossessPanic = null;
+      reject(new Error('Worker did not confirm the panic signal.'));
+    }, 10000);
+    const onAck = () => {
+      clearTimeout(timeout);
+      resolve();
+    };
+    pendingPossessPanic = onAck;
+    try {
+      socket.send(JSON.stringify({ type: 'POSSESS_PANIC' }));
+    } catch (error) {
+      clearTimeout(timeout);
+      pendingPossessPanic = null;
+      reject(error);
+    }
+  });
+
+  await rotatePossessOwnerSession(userId);
 }
 
 function normalizePossessSession(raw) {
@@ -2994,13 +3051,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.action === 'PANIC_POSSESSORS') {
-    try {
-      panicPossessors();
-      sendResponse({ ok: true });
-    } catch (err) {
-      sendResponse({ ok: false, error: err.message });
-    }
-    return false;
+    panicPossessors()
+      .then(() => sendResponse({ ok: true }))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
   }
 
   if (msg.action === 'CREATE_GROUP_ROOM') {

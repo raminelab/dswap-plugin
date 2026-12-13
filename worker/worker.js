@@ -728,6 +728,14 @@ export class SwapRoom extends DurableObject {
 
       att.role = role;
       ws.serializeAttachment(att);
+      if (await this.ctx.storage.get('possessRevoked')) {
+        try {
+          ws.send(JSON.stringify({
+            type: role === 'participant' ? 'POSSESS_BACK_ORIGINAL' : 'POSSESS_SESSION_REVOKED'
+          }));
+        } catch (_) {}
+        return;
+      }
       try {
         ws.send(JSON.stringify({ type: 'POSSESS_READY', count: this.getPossessCount() }));
       } catch (_) {}
@@ -736,6 +744,7 @@ export class SwapRoom extends DurableObject {
     }
 
     if (att.role === 'owner' && data?.type === 'POSSESS_PANIC') {
+      await this.ctx.storage.put('possessRevoked', true);
       const payload = JSON.stringify({ type: 'POSSESS_BACK_ORIGINAL' });
       for (const sock of this.ctx.getWebSockets('possess')) {
         if (sock.readyState !== WebSocket.OPEN) continue;
@@ -744,6 +753,9 @@ export class SwapRoom extends DurableObject {
           sock.send(payload);
         } catch (_) {}
       }
+      try {
+        ws.send(JSON.stringify({ type: 'POSSESS_PANIC_ACK' }));
+      } catch (_) {}
     }
   }
 

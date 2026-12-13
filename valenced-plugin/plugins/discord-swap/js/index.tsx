@@ -230,7 +230,7 @@ export default plugin<{ jsonStorage: PersistedPluginState }>({
                     type: "route",
                     parent: null,
                     useTitle: () => "Discord Swap",
-                    useDescription: () => "Swap / Possess, Group Swap & Multi-Device Sync (v3.2.8)",
+                    useDescription: () => "Swap / Possess, Group Swap & Multi-Device Sync (v3.2.9)",
                     screen: {
                         route: "DiscordSwapRoute",
                         getComponent: () => () => <DiscordSwapPage transport={transport} />

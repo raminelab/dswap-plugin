@@ -636,7 +636,7 @@ export function SwapDashboardModal({
                 return;
             }
         } else if (kind === "possess_panic") {
-            if (!snap.possessState.isOwner || !snap.possessState.connected || snap.possessState.count < 1) return;
+            if (!snap.possessState.isOwner || !snap.possessState.connected) return;
         }
         setConfirmKind(kind);
         setConfirmOpen(true);
@@ -660,7 +660,7 @@ export function SwapDashboardModal({
         if (confirmKind === "possess_panic") {
             try {
                 await transport.panicPossessors();
-                showLocalStatus("Panic signal sent. Possess users are returning to their original sessions.", "info");
+                showLocalStatus("Panic confirmed. Offline users will return to their original sessions when they reconnect.", "info");
             } catch (err) {
                 showLocalStatus(`Error: ${(err as Error)?.message || "Failed to return possess users."}`, "error");
             }
@@ -885,7 +885,7 @@ export function SwapDashboardModal({
         if (confirmKind === "possess_panic") {
             return {
                 title: "Return all possess users?",
-                desc: `This will force ${snap.possessState.count} active user${snap.possessState.count === 1 ? "" : "s"} of your session back to their original Discord account.`,
+                desc: "All participants in this installation's private possession room will return to their original accounts. Offline participants will return when they reconnect.",
                 btnText: "Panic: Back all",
                 btnVariant: "danger" as BtnVariant
             };
@@ -1106,10 +1106,10 @@ export function SwapDashboardModal({
                             </div>
                             <button
                                 type="button"
-                                disabled={!snap.possessState.connected || snap.possessState.count === 0 || busyAction}
+                                disabled={!snap.possessState.connected || busyAction}
                                 onClick={() => handleOpenConfirm("possess_panic")}
                                 style={btnStyle("danger", {
-                                    disabled: !snap.possessState.connected || snap.possessState.count === 0 || busyAction
+                                    disabled: !snap.possessState.connected || busyAction
                                 })}
                             >
                                 Panic: Back all
