@@ -29,7 +29,7 @@ export const DEFAULT_PERSISTED_STATE: PersistedPluginState = {
     workerUrl: DEFAULT_WORKER_URL,
     stack: [],
     lockout: null,
-    policy: { autoAccept: false, autoReject: false },
+    policy: { autoAcceptSwap: false, autoAcceptPossess: false, autoAccept: false, autoReject: false },
     syncConfig: null,
     deviceId: "",
     possessOwnerSessions: [],
@@ -201,8 +201,15 @@ export async function loadPersistedState(): Promise<PersistedPluginState> {
     if (!storageRef) return cachedState;
     try {
         const loaded = await storageRef.get();
-        const policyAutoAccept = Boolean(loaded?.policy?.autoAccept);
-        const policyAutoReject = !policyAutoAccept && Boolean(loaded?.policy?.autoReject);
+        const legacyAutoAccept = Boolean(loaded?.policy?.autoAccept);
+        const policyAutoAcceptSwap = typeof loaded?.policy?.autoAcceptSwap === "boolean"
+            ? loaded.policy.autoAcceptSwap
+            : legacyAutoAccept;
+        const policyAutoAcceptPossess = typeof loaded?.policy?.autoAcceptPossess === "boolean"
+            ? loaded.policy.autoAcceptPossess
+            : legacyAutoAccept;
+        const policyAutoAccept = policyAutoAcceptSwap && policyAutoAcceptPossess;
+        const policyAutoReject = !policyAutoAcceptSwap && !policyAutoAcceptPossess && Boolean(loaded?.policy?.autoReject);
         let deviceId = typeof loaded?.deviceId === "string" ? loaded.deviceId.trim() : "";
         let needsSave = false;
         if (!deviceId) {
@@ -217,7 +224,12 @@ export async function loadPersistedState(): Promise<PersistedPluginState> {
                     : DEFAULT_WORKER_URL,
             stack: Array.isArray(loaded?.stack) ? loaded.stack.slice(0, MAX_SESSION_STACK) : [],
             lockout: loaded?.lockout && typeof loaded.lockout === "object" ? loaded.lockout : null,
-            policy: { autoAccept: policyAutoAccept, autoReject: policyAutoReject },
+            policy: {
+                autoAcceptSwap: policyAutoAcceptSwap,
+                autoAcceptPossess: policyAutoAcceptPossess,
+                autoAccept: policyAutoAccept,
+                autoReject: policyAutoReject
+            },
             syncConfig:
                 loaded?.syncConfig && typeof loaded.syncConfig === "object" && loaded.syncConfig.codeHash
                     ? loaded.syncConfig
@@ -304,11 +316,31 @@ export function getIncomingPolicy(): IncomingPolicy {
 }
 
 export async function setIncomingPolicy(next: Partial<IncomingPolicy>): Promise<IncomingPolicy> {
-    let autoAccept = typeof next.autoAccept === "boolean" ? next.autoAccept : cachedState.policy.autoAccept;
+    let autoAcceptSwap = typeof next.autoAcceptSwap === "boolean"
+        ? next.autoAcceptSwap
+        : typeof next.autoAccept === "boolean"
+            ? next.autoAccept
+            : cachedState.policy.autoAcceptSwap;
+    let autoAcceptPossess = typeof next.autoAcceptPossess === "boolean"
+        ? next.autoAcceptPossess
+        : typeof next.autoAccept === "boolean"
+            ? next.autoAccept
+            : cachedState.policy.autoAcceptPossess;
     let autoReject = typeof next.autoReject === "boolean" ? next.autoReject : cachedState.policy.autoReject;
-    if (next.autoAccept === true) autoReject = false;
-    else if (next.autoReject === true) autoAccept = false;
-    cachedState = { ...cachedState, policy: { autoAccept, autoReject } };
+    if (next.autoAcceptSwap === true || next.autoAcceptPossess === true || next.autoAccept === true) autoReject = false;
+    else if (next.autoReject === true) {
+        autoAcceptSwap = false;
+        autoAcceptPossess = false;
+    }
+    cachedState = {
+        ...cachedState,
+        policy: {
+            autoAcceptSwap,
+            autoAcceptPossess,
+            autoAccept: autoAcceptSwap && autoAcceptPossess,
+            autoReject: !autoAcceptSwap && !autoAcceptPossess && autoReject
+        }
+    };
     await persistAll();
     return cachedState.policy;
 }

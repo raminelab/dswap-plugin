@@ -24,6 +24,9 @@ export interface LockRecord {
 }
 
 export interface IncomingPolicy {
+    autoAcceptSwap: boolean;
+    autoAcceptPossess: boolean;
+    /** @deprecated Kept as an aggregate for older UI/code compatibility. */
     autoAccept: boolean;
     autoReject: boolean;
 }

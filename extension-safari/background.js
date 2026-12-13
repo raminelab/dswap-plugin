@@ -2,6 +2,9 @@
 const DEFAULT_WORKER_URL = 'wss://discord-swap-worker.raminecraft60.workers.dev';
 const WORKER_URL_STORAGE_KEY = 'dswapWorkerUrl';
 const AUTO_ACCEPT_STORAGE_KEY = 'dswapAutoAccept';
+const AUTO_ACCEPT_SWAP_STORAGE_KEY = 'dswapAutoAcceptSwap';
+const AUTO_ACCEPT_POSSESS_STORAGE_KEY = 'dswapAutoAcceptPossess';
+const BLOCKED_INCOMING_USERS_STORAGE_KEY = 'dswapBlockedIncomingUsers';
 const AUTO_REJECT_STORAGE_KEY = 'dswapAutoReject';
 const SYNC_STORAGE_KEY = 'dswapSyncConfig';
 const SYNC_DEVICE_ID_KEY = 'dswapDeviceId';
@@ -9,6 +12,9 @@ const POSSESS_OWNER_STORAGE_KEY = 'dswapPossessOwnerSessions';
 const POSSESS_MEMBER_STORAGE_KEY = 'dswapPossessMemberSessions';
 let currentWorkerUrl = DEFAULT_WORKER_URL;
 let autoAcceptEnabled = false;
+let autoAcceptSwapEnabled = false;
+let autoAcceptPossessEnabled = false;
+let blockedIncomingUsers = [];
 let autoRejectEnabled = false;
 let syncConfig = null; // { code, codeHash, ownerUserId, originToken, lastRev }
 let syncDeviceId = null;
@@ -69,11 +75,14 @@ async function ensureWorkerUrlLoaded() {
         const data = await chrome.storage.local.get([
           WORKER_URL_STORAGE_KEY,
           AUTO_ACCEPT_STORAGE_KEY,
+          AUTO_ACCEPT_SWAP_STORAGE_KEY,
+          AUTO_ACCEPT_POSSESS_STORAGE_KEY,
           AUTO_REJECT_STORAGE_KEY,
           SYNC_STORAGE_KEY,
           SYNC_DEVICE_ID_KEY,
           POSSESS_OWNER_STORAGE_KEY,
           POSSESS_MEMBER_STORAGE_KEY
+          , BLOCKED_INCOMING_USERS_STORAGE_KEY
         ]);
         const saved = data?.[WORKER_URL_STORAGE_KEY];
         if (typeof saved === 'string' && saved.trim()) {
@@ -81,8 +90,24 @@ async function ensureWorkerUrlLoaded() {
         } else {
           currentWorkerUrl = DEFAULT_WORKER_URL;
         }
-        autoAcceptEnabled = Boolean(data?.[AUTO_ACCEPT_STORAGE_KEY]);
-        autoRejectEnabled = !autoAcceptEnabled && Boolean(data?.[AUTO_REJECT_STORAGE_KEY]);
+        const legacyAutoAccept = Boolean(data?.[AUTO_ACCEPT_STORAGE_KEY]);
+        autoAcceptSwapEnabled = typeof data?.[AUTO_ACCEPT_SWAP_STORAGE_KEY] === 'boolean'
+          ? data[AUTO_ACCEPT_SWAP_STORAGE_KEY]
+          : legacyAutoAccept;
+        autoAcceptPossessEnabled = typeof data?.[AUTO_ACCEPT_POSSESS_STORAGE_KEY] === 'boolean'
+          ? data[AUTO_ACCEPT_POSSESS_STORAGE_KEY]
+          : legacyAutoAccept;
+        blockedIncomingUsers = Array.isArray(data?.[BLOCKED_INCOMING_USERS_STORAGE_KEY])
+          ? data[BLOCKED_INCOMING_USERS_STORAGE_KEY]
+              .filter(entry => entry && /^\d{15,22}$/.test(entry.userId))
+              .slice(0, 100)
+              .map(entry => ({
+                userId: entry.userId,
+                name: typeof entry.name === 'string' && entry.name.trim() ? entry.name.trim() : entry.userId
+              }))
+          : [];
+        autoAcceptEnabled = autoAcceptSwapEnabled && autoAcceptPossessEnabled;
+        autoRejectEnabled = !autoAcceptSwapEnabled && !autoAcceptPossessEnabled && Boolean(data?.[AUTO_REJECT_STORAGE_KEY]);
         syncConfig = data?.[SYNC_STORAGE_KEY] && typeof data[SYNC_STORAGE_KEY] === 'object' ? data[SYNC_STORAGE_KEY] : null;
         possessOwnerSessions = Array.isArray(data?.[POSSESS_OWNER_STORAGE_KEY])
           ? data[POSSESS_OWNER_STORAGE_KEY].filter((entry) =>
@@ -108,6 +133,8 @@ async function ensureWorkerUrlLoaded() {
       } catch (_) {
         currentWorkerUrl = DEFAULT_WORKER_URL;
         autoAcceptEnabled = false;
+        autoAcceptSwapEnabled = false;
+        autoAcceptPossessEnabled = false;
         autoRejectEnabled = false;
       }
       return currentWorkerUrl;
@@ -1538,7 +1565,10 @@ async function ensureInboxConnection(userId) {
             possessSession: normalizePossessSession(data.possessSession)
           });
 
-          if (autoAcceptEnabled) {
+          const shouldAutoAccept = mode === 'swap'
+            ? autoAcceptSwapEnabled
+            : autoAcceptPossessEnabled;
+          if (shouldAutoAccept) {
             await acceptIncomingSwapRequest(data.reqId, mode, { auto: true, senderName });
             return;
           }
@@ -2014,29 +2044,62 @@ async function sendSwapRequestToTarget(
   });
 }
 
-async function updateAutoPolicy({ autoAccept, autoReject } = {}) {
+async function updateAutoPolicy({ autoAcceptSwap, autoAcceptPossess, autoAccept, autoReject, blockedUsers } = {}) {
   await ensureWorkerUrlLoaded();
-  let nextAccept = typeof autoAccept === 'boolean' ? autoAccept : autoAcceptEnabled;
+  let nextSwap = typeof autoAcceptSwap === 'boolean'
+    ? autoAcceptSwap
+    : typeof autoAccept === 'boolean'
+      ? autoAccept
+      : autoAcceptSwapEnabled;
+  let nextPossess = typeof autoAcceptPossess === 'boolean'
+    ? autoAcceptPossess
+    : typeof autoAccept === 'boolean'
+      ? autoAccept
+      : autoAcceptPossessEnabled;
   let nextReject = typeof autoReject === 'boolean' ? autoReject : autoRejectEnabled;
 
-  // Enforce mutual exclusivity: enabling one automatically turns the other off.
-  if (typeof autoAccept === 'boolean' && autoAccept) {
+  if (nextSwap || nextPossess) {
     nextReject = false;
   } else if (typeof autoReject === 'boolean' && autoReject) {
-    nextAccept = false;
+    nextSwap = false;
+    nextPossess = false;
   }
 
-  autoAcceptEnabled = Boolean(nextAccept);
-  autoRejectEnabled = !autoAcceptEnabled && Boolean(nextReject);
+  autoAcceptSwapEnabled = Boolean(nextSwap);
+  autoAcceptPossessEnabled = Boolean(nextPossess);
+  autoAcceptEnabled = autoAcceptSwapEnabled && autoAcceptPossessEnabled;
+  autoRejectEnabled = !autoAcceptSwapEnabled && !autoAcceptPossessEnabled && Boolean(nextReject);
+  if (Array.isArray(blockedUsers)) {
+    blockedIncomingUsers = blockedUsers
+      .filter(entry => entry && /^\d{15,22}$/.test(entry.userId))
+      .slice(0, 100)
+      .map(entry => ({
+        userId: entry.userId,
+        name: typeof entry.name === 'string' && entry.name.trim() ? entry.name.trim() : entry.userId
+      }));
+  }
 
   await chrome.storage.local.set({
+    [AUTO_ACCEPT_SWAP_STORAGE_KEY]: autoAcceptSwapEnabled,
+    [AUTO_ACCEPT_POSSESS_STORAGE_KEY]: autoAcceptPossessEnabled,
+    [AUTO_ACCEPT_SWAP_STORAGE_KEY]: autoAcceptSwapEnabled,
+    [AUTO_ACCEPT_POSSESS_STORAGE_KEY]: autoAcceptPossessEnabled,
     [AUTO_ACCEPT_STORAGE_KEY]: autoAcceptEnabled,
-    [AUTO_REJECT_STORAGE_KEY]: autoRejectEnabled
+    [AUTO_REJECT_STORAGE_KEY]: autoRejectEnabled,
+    [BLOCKED_INCOMING_USERS_STORAGE_KEY]: blockedIncomingUsers
   });
 
   return {
     ok: true,
+    autoAcceptSwap: autoAcceptSwapEnabled,
+    autoAcceptPossess: autoAcceptPossessEnabled,
     autoAccept: autoAcceptEnabled,
+    autoAcceptSwap: autoAcceptSwapEnabled,
+    autoAcceptPossess: autoAcceptPossessEnabled,
+    autoAcceptSwap: autoAcceptSwapEnabled,
+    autoAcceptPossess: autoAcceptPossessEnabled,
+    autoAcceptSwap: autoAcceptSwapEnabled,
+    autoAcceptPossess: autoAcceptPossessEnabled,
     autoReject: autoRejectEnabled
   };
 }
@@ -2997,6 +3060,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           workerUrl,
           defaultWorkerUrl: DEFAULT_WORKER_URL,
           autoAccept: autoAcceptEnabled,
+          autoAcceptSwap: autoAcceptSwapEnabled,
+          autoAcceptPossess: autoAcceptPossessEnabled,
           autoReject: autoRejectEnabled,
           syncState: buildPublicSyncState()
         })
@@ -3006,7 +3071,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.action === 'SET_AUTO_POLICY') {
-    updateAutoPolicy({ autoAccept: msg.autoAccept, autoReject: msg.autoReject })
+    updateAutoPolicy({ autoAcceptSwap: msg.autoAcceptSwap, autoAcceptPossess: msg.autoAcceptPossess, autoAccept: msg.autoAccept, autoReject: msg.autoReject })
       .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, error: err.message }));
     return true;
@@ -3037,6 +3102,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             workerUrl: currentWorkerUrl,
             defaultWorkerUrl: DEFAULT_WORKER_URL,
             autoAccept: autoAcceptEnabled,
+            autoAcceptSwap: autoAcceptSwapEnabled,
+            autoAcceptPossess: autoAcceptPossessEnabled,
             autoReject: autoRejectEnabled,
             syncState: buildPublicSyncState(),
             possessState: buildPublicPossessState(),

@@ -386,7 +386,8 @@ export class ValencedSwapTransport {
                 return;
             }
 
-            if (policy.autoAccept) {
+            const shouldAutoAccept = mode === "swap" ? policy.autoAcceptSwap : policy.autoAcceptPossess;
+            if (shouldAutoAccept) {
                 const myToken = formatWireToken(getActiveToken());
                 if (!myToken) {
                     sendReply({

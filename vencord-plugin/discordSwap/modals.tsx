@@ -376,7 +376,7 @@ interface DashboardModalProps {
     onUpdateWorkerUrl: (nextUrl: string) => void;
 }
 
-type ConfirmKind = "request" | "force_stop" | "group_start" | "enable_auto_accept" | "possess_panic";
+type ConfirmKind = "request" | "force_stop" | "group_start" | "enable_auto_accept_swap" | "enable_auto_accept_possess" | "possess_panic";
 
 export function SwapDashboardModal({
     modalProps,
@@ -662,8 +662,13 @@ export function SwapDashboardModal({
             return;
         }
 
-        if (confirmKind === "enable_auto_accept") {
-            await applyAutoPolicy({ autoAccept: true, autoReject: false });
+        if (confirmKind === "enable_auto_accept_swap") {
+            await applyAutoPolicy({ autoAcceptSwap: true, autoReject: false });
+            return;
+        }
+
+        if (confirmKind === "enable_auto_accept_possess") {
+            await applyAutoPolicy({ autoAcceptPossess: true, autoReject: false });
             return;
         }
 
@@ -697,13 +702,17 @@ export function SwapDashboardModal({
         }
     };
 
-    const applyAutoPolicy = async (payload: { autoAccept?: boolean; autoReject?: boolean }) => {
+    const applyAutoPolicy = async (payload: { autoAcceptSwap?: boolean; autoAcceptPossess?: boolean; autoAccept?: boolean; autoReject?: boolean }) => {
         setSettingsError("");
         try {
             const updated = await setIncomingPolicy(payload);
             transport.emitChange();
-            if (updated.autoAccept) {
-                showLocalStatus("Auto-Accept enabled. Incoming Swap/Possess requests will be accepted automatically.", "info");
+            if (updated.autoAcceptSwap && updated.autoAcceptPossess) {
+                showLocalStatus("Auto-Accept enabled for Swap and Possess requests.", "info");
+            } else if (updated.autoAcceptSwap) {
+                showLocalStatus("Auto-Accept Swap enabled.", "info");
+            } else if (updated.autoAcceptPossess) {
+                showLocalStatus("Auto-Accept Possess enabled.", "info");
             } else if (updated.autoReject) {
                 showLocalStatus("Auto-Reject enabled. Incoming requests will be declined automatically.", "info");
             } else {
@@ -824,11 +833,19 @@ export function SwapDashboardModal({
                 btnVariant: "danger" as BtnVariant
             };
         }
-        if (confirmKind === "enable_auto_accept") {
+        if (confirmKind === "enable_auto_accept_swap") {
             return {
-                title: "Enable Auto-Accept?",
-                desc: "Anyone who sends a Swap or Possess request while Discord is open will be accepted automatically without asking for confirmation. Only enable this with people you trust.",
-                btnText: "Enable Auto-Accept",
+                title: "Enable Auto-Accept Swap?",
+                desc: "Anyone who sends a Swap request while Discord is open will be accepted automatically without asking for confirmation. Only enable this with people you trust.",
+                btnText: "Enable Auto-Accept Swap",
+                btnVariant: "danger" as BtnVariant
+            };
+        }
+        if (confirmKind === "enable_auto_accept_possess") {
+            return {
+                title: "Enable Auto-Accept Possess?",
+                desc: "Anyone who sends a Possess request or invite while Discord is open will be accepted automatically without asking for confirmation. Only enable this with people you trust.",
+                btnText: "Enable Auto-Accept Possess",
                 btnVariant: "danger" as BtnVariant
             };
         }
@@ -912,7 +929,7 @@ export function SwapDashboardModal({
                     </div>
 
                     {/* Auto-Accept / Auto-Reject Banner */}
-                    {(policy.autoAccept || policy.autoReject) && (
+                    {(policy.autoAcceptSwap || policy.autoAcceptPossess || policy.autoReject) && (
                         <button
                             type="button"
                             onClick={handleOpenSettings}
@@ -931,8 +948,14 @@ export function SwapDashboardModal({
                                 cursor: "pointer"
                             }}
                         >
-                            {policy.autoAccept
-                                ? "Auto-Accept is ON — Incoming requests accept automatically (Click to change)"
+                            {policy.autoReject
+                                ? "Auto-Reject is ON — Incoming requests decline automatically (Click to change)"
+                                : policy.autoAcceptSwap && policy.autoAcceptPossess
+                                ? "Auto-Accept is ON for Swap and Possess (Click to change)"
+                                : policy.autoAcceptSwap
+                                ? "Auto-Accept Swap is ON (Click to change)"
+                                : policy.autoAcceptPossess
+                                ? "Auto-Accept Possess is ON (Click to change)"
                                 : "Auto-Reject is ON — Incoming requests decline automatically (Click to change)"}
                         </button>
                     )}
@@ -1660,20 +1683,37 @@ export function SwapDashboardModal({
                                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px", padding: "4px 0" }}>
                                         <div style={{ flex: 1 }}>
                                             <div style={{ fontSize: "12px", fontWeight: 600, color: "#ffffff", marginBottom: "2px" }}>
-                                                Auto-Accept Requests
+                                                        Auto-Accept Swap
                                             </div>
                                             <div style={{ fontSize: "10px", color: "#949ba4", lineHeight: 1.35 }}>
-                                                Automatically accept Swap/Possess requests without confirmation.
+                                                        Automatically accept Swap requests without confirmation.
                                             </div>
                                         </div>
-                                        {renderPillSwitch(policy.autoAccept, next => {
+                                                {renderPillSwitch(policy.autoAcceptSwap, next => {
                                             if (next) {
-                                                handleOpenConfirm("enable_auto_accept");
+                                                        handleOpenConfirm("enable_auto_accept_swap");
                                             } else {
-                                                void applyAutoPolicy({ autoAccept: false });
+                                                        void applyAutoPolicy({ autoAcceptSwap: false });
                                             }
                                         })}
                                     </div>
+                                            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px", padding: "4px 0" }}>
+                                                <div style={{ flex: 1 }}>
+                                                    <div style={{ fontSize: "12px", fontWeight: 600, color: "#ffffff", marginBottom: "2px" }}>
+                                                        Auto-Accept Possess
+                                                    </div>
+                                                    <div style={{ fontSize: "10px", color: "#949ba4", lineHeight: 1.35 }}>
+                                                        Automatically accept Possess requests and invites without confirmation.
+                                                    </div>
+                                                </div>
+                                                {renderPillSwitch(policy.autoAcceptPossess, next => {
+                                                    if (next) {
+                                                        handleOpenConfirm("enable_auto_accept_possess");
+                                                    } else {
+                                                        void applyAutoPolicy({ autoAcceptPossess: false });
+                                                    }
+                                                })}
+                                            </div>
                                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px", padding: "4px 0" }}>
                                         <div style={{ flex: 1 }}>
                                             <div style={{ fontSize: "12px", fontWeight: 600, color: "#ffffff", marginBottom: "2px" }}>
@@ -1688,7 +1728,6 @@ export function SwapDashboardModal({
                                             next => {
                                                 void applyAutoPolicy({
                                                     autoReject: next,
-                                                    autoAccept: next ? false : policy.autoAccept
                                                 });
                                             },
                                             { warn: true }

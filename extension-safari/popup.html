@@ -634,11 +634,21 @@
         <div class="settings-label">Incoming Requests</div>
         <div class="switch-row">
           <div class="switch-info">
-            <div class="switch-title">Auto-Accept Requests</div>
-            <div class="switch-desc">Automatically accept Swap/Possess requests without confirmation.</div>
+            <div class="switch-title">Auto-Accept Swap</div>
+            <div class="switch-desc">Automatically accept Swap requests without confirmation.</div>
           </div>
           <label class="switch">
-            <input id="autoAcceptToggle" type="checkbox" />
+            <input id="autoAcceptSwapToggle" type="checkbox" />
+            <span class="switch-slider"></span>
+          </label>
+        </div>
+        <div class="switch-row">
+          <div class="switch-info">
+            <div class="switch-title">Auto-Accept Possess</div>
+            <div class="switch-desc">Automatically accept Possess requests and invites without confirmation.</div>
+          </div>
+          <label class="switch">
+            <input id="autoAcceptPossessToggle" type="checkbox" />
             <span class="switch-slider"></span>
           </label>
         </div>

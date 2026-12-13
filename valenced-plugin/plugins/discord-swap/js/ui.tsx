@@ -727,21 +727,26 @@ export function DiscordSwapDashboard({ transport }: { transport: ValencedSwapTra
         );
     };
 
-    const openEnableAutoAcceptConfirm = () => {
-        const alertKey = `dswap-autoaccept-${Date.now()}`;
+    const openEnableAutoAcceptConfirm = (kind: "swap" | "possess") => {
+        const alertKey = `dswap-autoaccept-${kind}-${Date.now()}`;
+        const isSwap = kind === "swap";
         AlertActionCreators.openAlert(
             alertKey,
             <AlertModal
-                title="Enable Auto-Accept?"
-                content="Anyone who sends a Swap or Possess request while Discord is open will be accepted automatically without asking for confirmation. Only enable this with people you trust."
+                title={isSwap ? "Enable Auto-Accept Swap?" : "Enable Auto-Accept Possess?"}
+                content={isSwap
+                    ? "Anyone who sends a Swap request while Discord is open will be accepted automatically without asking for confirmation. Only enable this with people you trust."
+                    : "Anyone who sends a Possess request or invite while Discord is open will be accepted automatically without asking for confirmation. Only enable this with people you trust."}
                 actions={
                     <>
                         <AlertActionButton
                             variant="destructive"
-                            text="Enable Auto-Accept"
+                            text={isSwap ? "Enable Auto-Accept Swap" : "Enable Auto-Accept Possess"}
                             onPress={() => {
                                 AlertActionCreators.dismissAlert(alertKey);
-                                void applyAutoPolicy({ autoAccept: true, autoReject: false });
+                                void applyAutoPolicy(isSwap
+                                    ? { autoAcceptSwap: true, autoReject: false }
+                                    : { autoAcceptPossess: true, autoReject: false });
                             }}
                         />
                         <AlertActionButton
@@ -757,13 +762,17 @@ export function DiscordSwapDashboard({ transport }: { transport: ValencedSwapTra
         );
     };
 
-    const applyAutoPolicy = async (payload: { autoAccept?: boolean; autoReject?: boolean }) => {
+    const applyAutoPolicy = async (payload: { autoAcceptSwap?: boolean; autoAcceptPossess?: boolean; autoAccept?: boolean; autoReject?: boolean }) => {
         setSettingsError("");
         try {
             const updated = await setIncomingPolicy(payload);
             transport.emitChange();
-            if (updated.autoAccept) {
-                showStatus("Auto-Accept enabled. Incoming Swap/Possess requests will be accepted automatically.", "info");
+            if (updated.autoAcceptSwap && updated.autoAcceptPossess) {
+                showStatus("Auto-Accept enabled for Swap and Possess requests.", "info");
+            } else if (updated.autoAcceptSwap) {
+                showStatus("Auto-Accept Swap enabled.", "info");
+            } else if (updated.autoAcceptPossess) {
+                showStatus("Auto-Accept Possess enabled.", "info");
             } else if (updated.autoReject) {
                 showStatus("Auto-Reject enabled. Incoming requests will be declined automatically.", "info");
             } else {
@@ -1072,19 +1081,39 @@ export function DiscordSwapDashboard({ transport }: { transport: ValencedSwapTra
                         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10, paddingVertical: 4 }}>
                             <View style={{ flex: 1 }}>
                                 <Text variant="text-xs/semibold" style={{ color: "#ffffff", fontSize: 12, marginBottom: 2 }}>
-                                    Auto-Accept Requests
+                                    Auto-Accept Swap
                                 </Text>
                                 <Text variant="text-xs/normal" style={{ color: "#949ba4", fontSize: 10 }}>
-                                    Automatically accept Swap/Possess requests without confirmation.
+                                    Automatically accept Swap requests without confirmation.
                                 </Text>
                             </View>
                             <PillToggle
-                                checked={policy.autoAccept}
+                                checked={policy.autoAcceptSwap}
                                 onToggle={next => {
                                     if (next) {
-                                        openEnableAutoAcceptConfirm();
+                                        openEnableAutoAcceptConfirm("swap");
                                     } else {
-                                        void applyAutoPolicy({ autoAccept: false });
+                                        void applyAutoPolicy({ autoAcceptSwap: false });
+                                    }
+                                }}
+                            />
+                        </View>
+                        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10, paddingVertical: 4 }}>
+                            <View style={{ flex: 1 }}>
+                                <Text variant="text-xs/semibold" style={{ color: "#ffffff", fontSize: 12, marginBottom: 2 }}>
+                                    Auto-Accept Possess
+                                </Text>
+                                <Text variant="text-xs/normal" style={{ color: "#949ba4", fontSize: 10 }}>
+                                    Automatically accept Possess requests and invites without confirmation.
+                                </Text>
+                            </View>
+                            <PillToggle
+                                checked={policy.autoAcceptPossess}
+                                onToggle={next => {
+                                    if (next) {
+                                        openEnableAutoAcceptConfirm("possess");
+                                    } else {
+                                        void applyAutoPolicy({ autoAcceptPossess: false });
                                     }
                                 }}
                             />
@@ -1103,8 +1132,7 @@ export function DiscordSwapDashboard({ transport }: { transport: ValencedSwapTra
                                 warn
                                 onToggle={next => {
                                     void applyAutoPolicy({
-                                        autoReject: next,
-                                        autoAccept: next ? false : policy.autoAccept
+                                        autoReject: next
                                     });
                                 }}
                             />
@@ -1176,7 +1204,7 @@ export function DiscordSwapDashboard({ transport }: { transport: ValencedSwapTra
                     </View>
 
                     {/* Policy Banner */}
-                    {(policy.autoAccept || policy.autoReject) && (
+                    {(policy.autoAcceptSwap || policy.autoAcceptPossess || policy.autoReject) && (
                         <Pressable
                             onPress={handleOpenSettings}
                             style={{
@@ -1193,9 +1221,13 @@ export function DiscordSwapDashboard({ transport }: { transport: ValencedSwapTra
                                 variant="text-xs/semibold"
                                 style={{ color: policy.autoReject ? "#ff7b7f" : "#f0b232", fontSize: 11 }}
                             >
-                                {policy.autoAccept
-                                    ? "Auto-Accept is ON — Incoming requests accept automatically (Click to change)"
-                                    : "Auto-Reject is ON — Incoming requests decline automatically (Click to change)"}
+                                {policy.autoReject
+                                    ? "Auto-Reject is ON — Incoming requests decline automatically (Click to change)"
+                                    : policy.autoAcceptSwap && policy.autoAcceptPossess
+                                        ? "Auto-Accept is ON for Swap and Possess (Click to change)"
+                                        : policy.autoAcceptSwap
+                                            ? "Auto-Accept Swap is ON (Click to change)"
+                                            : "Auto-Accept Possess is ON (Click to change)"}
                             </Text>
                         </Pressable>
                     )}

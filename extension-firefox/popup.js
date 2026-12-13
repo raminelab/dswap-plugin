@@ -18,9 +18,14 @@ const settingsModal = document.getElementById('settingsModal');
 const workerUrlInput = document.getElementById('workerUrlInput');
 const settingsHint = document.getElementById('settingsHint');
 const settingsError = document.getElementById('settingsError');
-const autoAcceptToggle = document.getElementById('autoAcceptToggle');
+const autoAcceptSwapToggle = document.getElementById('autoAcceptSwapToggle');
+const autoAcceptPossessToggle = document.getElementById('autoAcceptPossessToggle');
 const autoRejectToggle = document.getElementById('autoRejectToggle');
 const autoPolicyBadge = document.getElementById('autoPolicyBadge');
+const blockedUserIdInput = document.getElementById('blockedUserIdInput');
+const blockedUserNameInput = document.getElementById('blockedUserNameInput');
+const blockUserBtn = document.getElementById('blockUserBtn');
+const blockedUsersList = document.getElementById('blockedUsersList');
 const syncStatusBadge = document.getElementById('syncStatusBadge');
 const syncUnpairedBox = document.getElementById('syncUnpairedBox');
 const syncPairedBox = document.getElementById('syncPairedBox');
@@ -112,8 +117,10 @@ let confirmKind = 'request'; // 'request' | 'force_stop' | 'group_start' | 'enab
 let pendingActionMode = 'swap';
 let currentWorkerUrl = '';
 let defaultWorkerUrl = '';
-let autoAcceptEnabled = false;
+let autoAcceptSwapEnabled = false;
+let autoAcceptPossessEnabled = false;
 let autoRejectEnabled = false;
+let blockedUsers = [];
 let syncState = { paired: false, code: null, connected: false, deviceCount: 0, devices: [] };
 let possessState = { isOwner: false, isParticipant: false, connected: false, count: 0 };
 
@@ -564,7 +571,8 @@ async function init() {
     myName = res?.myName || null;
     if (res?.workerUrl) currentWorkerUrl = res.workerUrl;
     if (res?.defaultWorkerUrl) defaultWorkerUrl = res.defaultWorkerUrl;
-    autoAcceptEnabled = Boolean(res?.autoAccept);
+    autoAcceptSwapEnabled = Boolean(res?.autoAcceptSwap);
+    autoAcceptPossessEnabled = Boolean(res?.autoAcceptPossess);
     autoRejectEnabled = Boolean(res?.autoReject);
     if (res?.syncState) syncState = res.syncState;
     if (res?.possessState) possessState = res.possessState;
@@ -749,8 +757,12 @@ confirmSwapBtn.addEventListener('click', async () => {
     return;
   }
 
-  if (confirmKind === 'enable_auto_accept') {
-    await applyAutoPolicy({ autoAccept: true, autoReject: false });
+  if (confirmKind === 'enable_auto_accept_swap') {
+    await applyAutoPolicy({ autoAcceptSwap: true, autoReject: false });
+    return;
+  }
+  if (confirmKind === 'enable_auto_accept_possess') {
+    await applyAutoPolicy({ autoAcceptPossess: true, autoReject: false });
     return;
   }
 
@@ -885,14 +897,48 @@ async function handleDisconnectSync(revoke = false) {
   }
 }
 
+function renderBlockedUsers() {
+  blockedUsersList.replaceChildren();
+  if (!blockedUsers.length) {
+    const empty = document.createElement('div');
+    empty.className = 'chat-info';
+    empty.textContent = 'No users blocked.';
+    blockedUsersList.appendChild(empty);
+    return;
+  }
+  blockedUsers.forEach(user => {
+    const row = document.createElement('div');
+    row.className = 'group-room-header';
+    const label = document.createElement('span');
+    label.textContent = `${user.name} (${user.userId})`;
+    const remove = document.createElement('button');
+    remove.className = 'btn btn-secondary btn-compact';
+    remove.textContent = 'Remove';
+    remove.addEventListener('click', () => {
+      void applyAutoPolicy({ blockedUsers: blockedUsers.filter(entry => entry.userId !== user.userId) });
+    });
+    row.append(label, remove);
+    blockedUsersList.appendChild(row);
+  });
+}
+
 function renderAutoPolicyUI() {
-  autoAcceptToggle.checked = Boolean(autoAcceptEnabled);
+  autoAcceptSwapToggle.checked = Boolean(autoAcceptSwapEnabled);
+  autoAcceptPossessToggle.checked = Boolean(autoAcceptPossessEnabled);
   autoRejectToggle.checked = Boolean(autoRejectEnabled);
 
-  if (autoAcceptEnabled) {
+  if (autoAcceptSwapEnabled && autoAcceptPossessEnabled) {
     autoPolicyBadge.style.display = 'block';
     autoPolicyBadge.className = 'policy-banner';
-    autoPolicyBadge.textContent = 'Auto-Accept is ON — Incoming requests accept automatically (Click to change)';
+    autoPolicyBadge.textContent = 'Auto-Accept is ON for Swap and Possess (Click to change)';
+  } else if (autoAcceptSwapEnabled) {
+    autoPolicyBadge.style.display = 'block';
+    autoPolicyBadge.className = 'policy-banner';
+    autoPolicyBadge.textContent = 'Auto-Accept Swap is ON (Click to change)';
+  } else if (autoAcceptPossessEnabled) {
+    autoPolicyBadge.style.display = 'block';
+    autoPolicyBadge.className = 'policy-banner';
+    autoPolicyBadge.textContent = 'Auto-Accept Possess is ON (Click to change)';
   } else if (autoRejectEnabled) {
     autoPolicyBadge.style.display = 'block';
     autoPolicyBadge.className = 'policy-banner reject';
@@ -905,7 +951,8 @@ function renderAutoPolicyUI() {
 async function applyAutoPolicy(payload) {
   settingsError.style.display = 'none';
   settingsError.textContent = '';
-  autoAcceptToggle.disabled = true;
+  autoAcceptSwapToggle.disabled = true;
+  autoAcceptPossessToggle.disabled = true;
   autoRejectToggle.disabled = true;
 
   try {
@@ -916,12 +963,19 @@ async function applyAutoPolicy(payload) {
     if (!res?.ok) {
       throw new Error(res?.error || 'Failed to update incoming request policy.');
     }
-    autoAcceptEnabled = Boolean(res.autoAccept);
+    autoAcceptSwapEnabled = Boolean(res.autoAcceptSwap);
+    autoAcceptPossessEnabled = Boolean(res.autoAcceptPossess);
     autoRejectEnabled = Boolean(res.autoReject);
+    blockedUsers = Array.isArray(res.blockedUsers) ? res.blockedUsers : blockedUsers;
     renderAutoPolicyUI();
+    renderBlockedUsers();
 
-    if (autoAcceptEnabled) {
-      showStatus('Auto-Accept enabled. Incoming Swap/Possess requests will be accepted automatically.', 'info');
+    if (autoAcceptSwapEnabled && autoAcceptPossessEnabled) {
+      showStatus('Auto-Accept enabled for Swap and Possess requests.', 'info');
+    } else if (autoAcceptSwapEnabled) {
+      showStatus('Auto-Accept Swap enabled.', 'info');
+    } else if (autoAcceptPossessEnabled) {
+      showStatus('Auto-Accept Possess enabled.', 'info');
     } else if (autoRejectEnabled) {
       showStatus('Auto-Reject enabled. Incoming requests will be declined automatically.', 'info');
     } else {
@@ -932,17 +986,19 @@ async function applyAutoPolicy(payload) {
     settingsError.textContent = err.message;
     settingsError.style.display = 'block';
   } finally {
-    autoAcceptToggle.disabled = false;
+    autoAcceptSwapToggle.disabled = false;
+    autoAcceptPossessToggle.disabled = false;
     autoRejectToggle.disabled = false;
   }
 }
 
-function openEnableAutoAcceptConfirm() {
-  confirmKind = 'enable_auto_accept';
-  confirmTitle.textContent = 'Enable Auto-Accept?';
-  confirmDesc.textContent =
-    'Anyone who sends a Swap or Possess request while Discord is open will be accepted automatically without asking for confirmation. Only enable this with people you trust.';
-  confirmSwapBtn.textContent = 'Enable Auto-Accept';
+function openEnableAutoAcceptConfirm(kind) {
+  confirmKind = kind === 'swap' ? 'enable_auto_accept_swap' : 'enable_auto_accept_possess';
+  confirmTitle.textContent = kind === 'swap' ? 'Enable Auto-Accept Swap?' : 'Enable Auto-Accept Possess?';
+  confirmDesc.textContent = kind === 'swap'
+    ? 'Anyone who sends a Swap request while Discord is open will be accepted automatically without asking for confirmation. Only enable this with people you trust.'
+    : 'Anyone who sends a Possess request or invite while Discord is open will be accepted automatically without asking for confirmation. Only enable this with people you trust.';
+  confirmSwapBtn.textContent = kind === 'swap' ? 'Enable Auto-Accept Swap' : 'Enable Auto-Accept Possess';
   confirmSwapBtn.className = 'btn btn-danger';
   setConfirmModalOpen(true);
 }
@@ -956,7 +1012,8 @@ async function openSettingsModal() {
     if (res?.ok) {
       currentWorkerUrl = res.workerUrl || currentWorkerUrl;
       defaultWorkerUrl = res.defaultWorkerUrl || defaultWorkerUrl;
-      autoAcceptEnabled = Boolean(res.autoAccept);
+      autoAcceptSwapEnabled = Boolean(res.autoAcceptSwap);
+      autoAcceptPossessEnabled = Boolean(res.autoAcceptPossess);
       autoRejectEnabled = Boolean(res.autoReject);
       if (res.syncState) syncState = res.syncState;
     }
@@ -1037,19 +1094,25 @@ copySyncCodeBtn.addEventListener('click', async () => {
 disconnectSyncBtn.addEventListener('click', () => void handleDisconnectSync(false));
 revokeSyncBtn.addEventListener('click', () => void handleDisconnectSync(true));
 autoPolicyBadge.addEventListener('click', openSettingsModal);
-autoAcceptToggle.addEventListener('change', () => {
-  if (autoAcceptToggle.checked) {
-    // Revert checkbox immediately until user confirms the warning modal.
-    autoAcceptToggle.checked = false;
-    openEnableAutoAcceptConfirm();
+autoAcceptSwapToggle.addEventListener('change', () => {
+  if (autoAcceptSwapToggle.checked) {
+    autoAcceptSwapToggle.checked = false;
+    openEnableAutoAcceptConfirm('swap');
     return;
   }
-  void applyAutoPolicy({ autoAccept: false });
+  void applyAutoPolicy({ autoAcceptSwap: false });
+});
+autoAcceptPossessToggle.addEventListener('change', () => {
+  if (autoAcceptPossessToggle.checked) {
+    autoAcceptPossessToggle.checked = false;
+    openEnableAutoAcceptConfirm('possess');
+    return;
+  }
+  void applyAutoPolicy({ autoAcceptPossess: false });
 });
 autoRejectToggle.addEventListener('change', () => {
   void applyAutoPolicy({
-    autoReject: autoRejectToggle.checked,
-    autoAccept: autoRejectToggle.checked ? false : autoAcceptEnabled
+    autoReject: autoRejectToggle.checked
   });
 });
 cancelSettingsBtn.addEventListener('click', () => {

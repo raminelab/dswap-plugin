@@ -41,7 +41,7 @@ const LOGOUT_API_REGEX = /\/api\/(?:v\d+\/)?auth\/logout\b/i;
 
 let cachedStack: SavedSession[] = [];
 let cachedLockout: LockRecord | null = null;
-let cachedPolicy: IncomingPolicy = { autoAccept: false, autoReject: false };
+let cachedPolicy: IncomingPolicy = { autoAcceptSwap: false, autoAcceptPossess: false, autoAccept: false, autoReject: false };
 let cachedSyncConfig: SyncConfig | null = null;
 let cachedDeviceId = "";
 let cachedPossessOwnerSessions: PossessOwnerSession[] = [];
@@ -317,9 +317,16 @@ export async function loadPersistedState(): Promise<{
         await dsSet(KEY_DEVICE_ID, cachedDeviceId);
     }
 
-    const autoAccept = Boolean(policyRaw?.autoAccept);
-    const autoReject = !autoAccept && Boolean(policyRaw?.autoReject);
-    cachedPolicy = { autoAccept, autoReject };
+    const legacyAutoAccept = Boolean(policyRaw?.autoAccept);
+    const autoAcceptSwap = typeof policyRaw?.autoAcceptSwap === "boolean"
+        ? policyRaw.autoAcceptSwap
+        : legacyAutoAccept;
+    const autoAcceptPossess = typeof policyRaw?.autoAcceptPossess === "boolean"
+        ? policyRaw.autoAcceptPossess
+        : legacyAutoAccept;
+    const autoAccept = autoAcceptSwap && autoAcceptPossess;
+    const autoReject = !autoAcceptSwap && !autoAcceptPossess && Boolean(policyRaw?.autoReject);
+    cachedPolicy = { autoAcceptSwap, autoAcceptPossess, autoAccept, autoReject };
 
     syncUiProtectionClasses();
     return {
@@ -411,18 +418,30 @@ export function getIncomingPolicy(): IncomingPolicy {
 }
 
 export async function setIncomingPolicy(next: Partial<IncomingPolicy>): Promise<IncomingPolicy> {
-    let autoAccept = typeof next.autoAccept === "boolean" ? next.autoAccept : cachedPolicy.autoAccept;
+    let autoAcceptSwap = typeof next.autoAcceptSwap === "boolean"
+        ? next.autoAcceptSwap
+        : typeof next.autoAccept === "boolean"
+            ? next.autoAccept
+            : cachedPolicy.autoAcceptSwap;
+    let autoAcceptPossess = typeof next.autoAcceptPossess === "boolean"
+        ? next.autoAcceptPossess
+        : typeof next.autoAccept === "boolean"
+            ? next.autoAccept
+            : cachedPolicy.autoAcceptPossess;
     let autoReject = typeof next.autoReject === "boolean" ? next.autoReject : cachedPolicy.autoReject;
 
-    if (next.autoAccept === true) {
+    if (next.autoAcceptSwap === true || next.autoAcceptPossess === true || next.autoAccept === true) {
         autoReject = false;
     } else if (next.autoReject === true) {
-        autoAccept = false;
+        autoAcceptSwap = false;
+        autoAcceptPossess = false;
     }
 
     cachedPolicy = {
-        autoAccept: Boolean(autoAccept),
-        autoReject: !autoAccept && Boolean(autoReject)
+        autoAcceptSwap: Boolean(autoAcceptSwap),
+        autoAcceptPossess: Boolean(autoAcceptPossess),
+        autoAccept: Boolean(autoAcceptSwap && autoAcceptPossess),
+        autoReject: !autoAcceptSwap && !autoAcceptPossess && Boolean(autoReject)
     };
     await dsSet(KEY_POLICY, cachedPolicy);
     return cachedPolicy;

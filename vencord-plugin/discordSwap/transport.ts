@@ -604,7 +604,8 @@ export class SwapTransportManager {
             this.pendingIncoming.set(reqId, incoming);
             this.emitChange();
 
-            if (policy.autoAccept) {
+            const shouldAutoAccept = mode === "swap" ? policy.autoAcceptSwap : policy.autoAcceptPossess;
+            if (shouldAutoAccept) {
                 await this.acceptIncomingRequest(reqId, { auto: true });
                 return;
             }
