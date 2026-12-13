@@ -1,5 +1,5 @@
 // Default Cloudflare Worker URL (can be changed anytime from the extension Settings popup)
-const DEFAULT_WORKER_URL = 'wss://swap-test.raminecraft60.workers.dev';
+const DEFAULT_WORKER_URL = 'wss://discord-swap-worker.raminecraft60.workers.dev';
 const WORKER_URL_STORAGE_KEY = 'dswapWorkerUrl';
 const AUTO_ACCEPT_STORAGE_KEY = 'dswapAutoAccept';
 const AUTO_ACCEPT_SWAP_STORAGE_KEY = 'dswapAutoAcceptSwap';
