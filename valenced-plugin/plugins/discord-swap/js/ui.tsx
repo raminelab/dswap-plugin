@@ -6,7 +6,9 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Pressable, ScrollView, View } from "react-native";
 import {
     detectCurrentDmTarget,
+    blockRequestUser,
     getActiveIdentity,
+    getBlockedRequestUsers,
     getIncomingPolicy,
     getLockRecord,
     getWorkerUrl,
@@ -15,7 +17,8 @@ import {
     isSessionLocked,
     openOrCreateDmChannel,
     setIncomingPolicy,
-    setWorkerUrl
+    setWorkerUrl,
+    unblockRequestUser
 } from "./storage";
 import type { ValencedSwapTransport } from "./transport";
 import {
@@ -414,6 +417,8 @@ export function DiscordSwapDashboard({ transport }: { transport: ValencedSwapTra
     const hasCustomTokens = hasSavedCustomSessions();
     const lockRecord = getLockRecord();
     const policy = getIncomingPolicy();
+    const blockedRequestUsers = getBlockedRequestUsers();
+    const targetIsBlocked = blockedRequestUsers.some(user => user.userId === targetId);
     const now = Date.now();
     const locked = isSessionLocked(now);
     const cooldown = isCooldownActive(now);
@@ -783,6 +788,26 @@ export function DiscordSwapDashboard({ transport }: { transport: ValencedSwapTra
         }
     };
 
+    const blockTargetRequestUser = async () => {
+        try {
+            await blockRequestUser(targetId, targetName);
+            showStatus(`Requests from ${targetName} will be declined automatically.`, "info");
+            setTick(value => value + 1);
+        } catch (err) {
+            showStatus((err as Error)?.message || "Failed to update blocked users.", "error");
+        }
+    };
+
+    const handleUnblockRequestUser = async (userId: string, name: string) => {
+        try {
+            await unblockRequestUser(userId);
+            showStatus(`Unblocked requests from ${name}.`, "info");
+            setTick(value => value + 1);
+        } catch (err) {
+            setSettingsError((err as Error)?.message || "Failed to unblock user.");
+        }
+    };
+
     const handleCreateRoom = async () => {
         if (busyAction || lockActive || !myUserId) return;
         setBusyAction(true);
@@ -1073,6 +1098,32 @@ export function DiscordSwapDashboard({ transport }: { transport: ValencedSwapTra
 
                     <View style={{ borderTopWidth: 1, borderTopColor: "#3f4147", marginVertical: 10 }} />
 
+                    <View style={{ marginBottom: 10 }}>
+                        <Text variant="text-xs/semibold" style={{ color: "#b5bac1", fontSize: 11, marginBottom: 5 }}>
+                            Blocked Request Users
+                        </Text>
+                        <View style={{ backgroundColor: "#2b2d31", borderRadius: 6, padding: 6, gap: 6, maxHeight: 180 }}>
+                            {blockedRequestUsers.length === 0 ? (
+                                <Text variant="text-xs/normal" style={{ color: "#949ba4", fontSize: 11, textAlign: "center", padding: 12 }}>
+                                    No users blocked.
+                                </Text>
+                            ) : blockedRequestUsers.map(user => (
+                                <View key={user.userId} style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, backgroundColor: "#1e1f22", borderWidth: 1, borderColor: "#3f4147", borderRadius: 6, padding: 8 }}>
+                                    <View style={{ flex: 1 }}>
+                                        <Text variant="text-xs/semibold" style={{ color: "#ffffff", fontSize: 12 }}>{user.name}</Text>
+                                        <Text variant="text-xs/normal" style={{ color: "#949ba4", fontSize: 10 }}>{user.userId}</Text>
+                                    </View>
+                                    <ExtButton
+                                        variant="secondary"
+                                        text="Unblock"
+                                        compact
+                                        onPress={() => void handleUnblockRequestUser(user.userId, user.name)}
+                                    />
+                                </View>
+                            ))}
+                        </View>
+                    </View>
+
                     {/* Incoming Requests */}
                     <View style={{ marginBottom: 10 }}>
                         <Text variant="text-xs/semibold" style={{ color: "#b5bac1", fontSize: 11, marginBottom: 5 }}>
@@ -1167,6 +1218,12 @@ export function DiscordSwapDashboard({ transport }: { transport: ValencedSwapTra
                             onPress={() => void handleSaveWorkerUrl(false)}
                         />
                     </View>
+                    <ExtButton
+                        variant={targetIsBlocked ? "secondary" : "danger"}
+                        text={targetIsBlocked ? "Blocked" : "Block Request"}
+                        disabled={!/^\d{15,22}$/.test(targetId) || targetId === myUserId || targetIsBlocked || busyAction}
+                        onPress={() => void blockTargetRequestUser()}
+                    />
                 </View>
             ) : (
                 /* Main Extension-Matching Dashboard */

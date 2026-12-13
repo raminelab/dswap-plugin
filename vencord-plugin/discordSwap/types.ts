@@ -34,6 +34,11 @@ export interface IncomingPolicy {
     autoReject: boolean;
 }
 
+export interface BlockedRequestUser {
+    userId: string;
+    name: string;
+}
+
 export interface MultiAccountBackup {
     tokensRaw: string | null;
     usersRaw: string | null;
@@ -115,6 +120,7 @@ export interface SyncPublicState {
 
 export interface IncomingSwapRequest {
     reqId: string;
+    fromUserId: string;
     fromName: string;
     mode: SwapMode;
     lockMinutes: number;

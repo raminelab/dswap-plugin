@@ -4,6 +4,7 @@ const WORKER_URL_STORAGE_KEY = 'dswapWorkerUrl';
 const AUTO_ACCEPT_STORAGE_KEY = 'dswapAutoAccept';
 const AUTO_ACCEPT_SWAP_STORAGE_KEY = 'dswapAutoAcceptSwap';
 const AUTO_ACCEPT_POSSESS_STORAGE_KEY = 'dswapAutoAcceptPossess';
+const BLOCKED_REQUEST_USERS_STORAGE_KEY = 'dswapBlockedRequestUsers';
 const BLOCKED_INCOMING_USERS_STORAGE_KEY = 'dswapBlockedIncomingUsers';
 const AUTO_REJECT_STORAGE_KEY = 'dswapAutoReject';
 const SYNC_STORAGE_KEY = 'dswapSyncConfig';
@@ -14,7 +15,7 @@ let currentWorkerUrl = DEFAULT_WORKER_URL;
 let autoAcceptEnabled = false;
 let autoAcceptSwapEnabled = false;
 let autoAcceptPossessEnabled = false;
-let blockedIncomingUsers = [];
+let blockedRequestUsers = [];
 let autoRejectEnabled = false;
 let syncConfig = null; // { code, codeHash, ownerUserId, originToken, lastRev }
 let syncDeviceId = null;
@@ -77,12 +78,13 @@ async function ensureWorkerUrlLoaded() {
           AUTO_ACCEPT_STORAGE_KEY,
           AUTO_ACCEPT_SWAP_STORAGE_KEY,
           AUTO_ACCEPT_POSSESS_STORAGE_KEY,
+          BLOCKED_REQUEST_USERS_STORAGE_KEY,
           AUTO_REJECT_STORAGE_KEY,
           SYNC_STORAGE_KEY,
           SYNC_DEVICE_ID_KEY,
           POSSESS_OWNER_STORAGE_KEY,
-          POSSESS_MEMBER_STORAGE_KEY
-          , BLOCKED_INCOMING_USERS_STORAGE_KEY
+          POSSESS_MEMBER_STORAGE_KEY,
+          BLOCKED_INCOMING_USERS_STORAGE_KEY
         ]);
         const saved = data?.[WORKER_URL_STORAGE_KEY];
         if (typeof saved === 'string' && saved.trim()) {
@@ -97,17 +99,16 @@ async function ensureWorkerUrlLoaded() {
         autoAcceptPossessEnabled = typeof data?.[AUTO_ACCEPT_POSSESS_STORAGE_KEY] === 'boolean'
           ? data[AUTO_ACCEPT_POSSESS_STORAGE_KEY]
           : legacyAutoAccept;
-        blockedIncomingUsers = Array.isArray(data?.[BLOCKED_INCOMING_USERS_STORAGE_KEY])
-          ? data[BLOCKED_INCOMING_USERS_STORAGE_KEY]
-              .filter(entry => entry && /^\d{15,22}$/.test(entry.userId))
-              .slice(0, 100)
-              .map(entry => ({
-                userId: entry.userId,
-                name: typeof entry.name === 'string' && entry.name.trim() ? entry.name.trim() : entry.userId
-              }))
-          : [];
         autoAcceptEnabled = autoAcceptSwapEnabled && autoAcceptPossessEnabled;
         autoRejectEnabled = !autoAcceptSwapEnabled && !autoAcceptPossessEnabled && Boolean(data?.[AUTO_REJECT_STORAGE_KEY]);
+        const savedBlockedUsers = Array.isArray(data?.[BLOCKED_REQUEST_USERS_STORAGE_KEY])
+          ? data[BLOCKED_REQUEST_USERS_STORAGE_KEY]
+          : data?.[BLOCKED_INCOMING_USERS_STORAGE_KEY];
+        blockedRequestUsers = Array.isArray(savedBlockedUsers)
+          ? savedBlockedUsers.filter(user =>
+              user && /^\d{15,22}$/.test(user.userId) && typeof user.name === 'string'
+            ).slice(0, 100)
+          : [];
         syncConfig = data?.[SYNC_STORAGE_KEY] && typeof data[SYNC_STORAGE_KEY] === 'object' ? data[SYNC_STORAGE_KEY] : null;
         possessOwnerSessions = Array.isArray(data?.[POSSESS_OWNER_STORAGE_KEY])
           ? data[POSSESS_OWNER_STORAGE_KEY].filter((entry) =>
@@ -135,6 +136,7 @@ async function ensureWorkerUrlLoaded() {
         autoAcceptEnabled = false;
         autoAcceptSwapEnabled = false;
         autoAcceptPossessEnabled = false;
+        blockedRequestUsers = [];
         autoRejectEnabled = false;
       }
       return currentWorkerUrl;
@@ -1540,6 +1542,16 @@ async function ensureInboxConnection(userId) {
 
         if (data.type === 'SWAP_REQUEST') {
           await ensureWorkerUrlLoaded();
+          const senderName = data.fromName || 'Someone';
+          const senderId = typeof data.fromUserId === 'string' ? data.fromUserId : '';
+          if (blockedRequestUsers.some(user => user.userId === senderId)) {
+            pendingIncomingByReqId.delete(data.reqId);
+            if (socket.readyState === WebSocket.OPEN) {
+              socket.send(JSON.stringify({ type: 'SWAP_DECLINE', reqId: data.reqId, mode }));
+            }
+            await showStatusToast(`Blocked request from ${senderName} was automatically declined.`, 'info');
+            return;
+          }
           const lockRecord = await checkAndHandleLockoutExpiry();
           if (lockRecord?.sessionLocked) {
             if (autoRejectEnabled && socket.readyState === WebSocket.OPEN) {
@@ -1547,7 +1559,6 @@ async function ensureInboxConnection(userId) {
             }
             return;
           }
-          const senderName = data.fromName || 'Someone';
           if (autoRejectEnabled) {
             pendingIncomingByReqId.delete(data.reqId);
             if (socket.readyState === WebSocket.OPEN) {
@@ -1935,6 +1946,7 @@ async function sendSwapRequestToTarget(
         JSON.stringify({
           type: 'SWAP_REQUEST',
           reqId,
+          fromUserId: myUserId,
           mode: safeMode,
           lockMinutes: safeLockMinutes,
           fromName: senderName,
@@ -2070,23 +2082,19 @@ async function updateAutoPolicy({ autoAcceptSwap, autoAcceptPossess, autoAccept,
   autoAcceptEnabled = autoAcceptSwapEnabled && autoAcceptPossessEnabled;
   autoRejectEnabled = !autoAcceptSwapEnabled && !autoAcceptPossessEnabled && Boolean(nextReject);
   if (Array.isArray(blockedUsers)) {
-    blockedIncomingUsers = blockedUsers
-      .filter(entry => entry && /^\d{15,22}$/.test(entry.userId))
+    blockedRequestUsers = blockedUsers
+      .filter(user => user && typeof user.userId === 'string' && /^\d{15,22}$/.test(user.userId))
       .slice(0, 100)
-      .map(entry => ({
-        userId: entry.userId,
-        name: typeof entry.name === 'string' && entry.name.trim() ? entry.name.trim() : entry.userId
-      }));
+      .map(user => ({ userId: user.userId, name: typeof user.name === 'string' && user.name.trim() ? user.name.trim() : user.userId }))
+      .filter(user => user.userId !== myUserId);
   }
 
   await chrome.storage.local.set({
     [AUTO_ACCEPT_SWAP_STORAGE_KEY]: autoAcceptSwapEnabled,
     [AUTO_ACCEPT_POSSESS_STORAGE_KEY]: autoAcceptPossessEnabled,
-    [AUTO_ACCEPT_SWAP_STORAGE_KEY]: autoAcceptSwapEnabled,
-    [AUTO_ACCEPT_POSSESS_STORAGE_KEY]: autoAcceptPossessEnabled,
     [AUTO_ACCEPT_STORAGE_KEY]: autoAcceptEnabled,
     [AUTO_REJECT_STORAGE_KEY]: autoRejectEnabled,
-    [BLOCKED_INCOMING_USERS_STORAGE_KEY]: blockedIncomingUsers
+    [BLOCKED_REQUEST_USERS_STORAGE_KEY]: blockedRequestUsers
   });
 
   return {
@@ -2094,13 +2102,8 @@ async function updateAutoPolicy({ autoAcceptSwap, autoAcceptPossess, autoAccept,
     autoAcceptSwap: autoAcceptSwapEnabled,
     autoAcceptPossess: autoAcceptPossessEnabled,
     autoAccept: autoAcceptEnabled,
-    autoAcceptSwap: autoAcceptSwapEnabled,
-    autoAcceptPossess: autoAcceptPossessEnabled,
-    autoAcceptSwap: autoAcceptSwapEnabled,
-    autoAcceptPossess: autoAcceptPossessEnabled,
-    autoAcceptSwap: autoAcceptSwapEnabled,
-    autoAcceptPossess: autoAcceptPossessEnabled,
-    autoReject: autoRejectEnabled
+    autoReject: autoRejectEnabled,
+    blockedUsers: blockedRequestUsers
   };
 }
 
@@ -3063,6 +3066,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           autoAcceptSwap: autoAcceptSwapEnabled,
           autoAcceptPossess: autoAcceptPossessEnabled,
           autoReject: autoRejectEnabled,
+          blockedUsers: blockedRequestUsers,
           syncState: buildPublicSyncState()
         })
       )
@@ -3071,7 +3075,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.action === 'SET_AUTO_POLICY') {
-    updateAutoPolicy({ autoAcceptSwap: msg.autoAcceptSwap, autoAcceptPossess: msg.autoAcceptPossess, autoAccept: msg.autoAccept, autoReject: msg.autoReject })
+    updateAutoPolicy({ autoAcceptSwap: msg.autoAcceptSwap, autoAcceptPossess: msg.autoAcceptPossess, autoAccept: msg.autoAccept, autoReject: msg.autoReject, blockedUsers: msg.blockedUsers })
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (msg.action === 'SET_BLOCKED_USERS') {
+    updateAutoPolicy({ blockedUsers: msg.blockedUsers })
       .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, error: err.message }));
     return true;

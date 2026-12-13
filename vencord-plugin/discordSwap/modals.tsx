@@ -7,13 +7,16 @@ import { React } from "@webpack/common";
 
 import {
     getActiveIdentity,
+    blockRequestUser,
+    getBlockedRequestUsers,
     getIncomingPolicy,
     getLockRecord,
     hasSavedCustomSessions,
     isCooldownActive,
     isSessionLocked,
     openOrCreateDmChannel,
-    setIncomingPolicy
+    setIncomingPolicy,
+    unblockRequestUser
 } from "./storage";
 import type { SwapTransportManager } from "./transport";
 import {
@@ -429,6 +432,8 @@ export function SwapDashboardModal({
     const hasCustomTokens = hasSavedCustomSessions();
     const lockRecord = getLockRecord();
     const policy = getIncomingPolicy();
+    const blockedRequestUsers = getBlockedRequestUsers();
+    const targetIsBlocked = blockedRequestUsers.some(user => user.userId === targetId);
     const now = Date.now();
     const locked = isSessionLocked(now);
     const cooldown = isCooldownActive(now);
@@ -720,6 +725,26 @@ export function SwapDashboardModal({
             }
         } catch (err) {
             setSettingsError((err as Error)?.message || "Failed to update incoming request policy.");
+        }
+    };
+
+    const blockTargetRequestUser = async () => {
+        try {
+            await blockRequestUser(targetId, targetName);
+            showLocalStatus(`Requests from ${targetName} will be declined automatically.`, "info");
+            setTick(value => value + 1);
+        } catch (err) {
+            showLocalStatus((err as Error)?.message || "Failed to update blocked users.", "error");
+        }
+    };
+
+    const handleUnblockRequestUser = async (userId: string, name: string) => {
+        try {
+            await unblockRequestUser(userId);
+            showLocalStatus(`Unblocked requests from ${name}.`, "info");
+            setTick(value => value + 1);
+        } catch (err) {
+            setSettingsError((err as Error)?.message || "Failed to unblock user.");
         }
     };
 
@@ -1233,6 +1258,16 @@ export function SwapDashboardModal({
                                             Invite Possess
                                         </button>
                                     </div>
+                                    <button
+                                        type="button"
+                                        disabled={!/^\d{15,22}$/.test(targetId) || targetId === myUserId || targetIsBlocked || busyAction}
+                                        onClick={() => void blockTargetRequestUser()}
+                                        style={btnStyle(targetIsBlocked ? "secondary" : "danger", {
+                                            disabled: !/^\d{15,22}$/.test(targetId) || targetId === myUserId || targetIsBlocked || busyAction
+                                        })}
+                                    >
+                                        {targetIsBlocked ? "Blocked" : "Block Request"}
+                                    </button>
                                 </div>
                             )}
                         </div>
@@ -1679,6 +1714,32 @@ export function SwapDashboardModal({
                                 <div style={{ marginBottom: "10px" }}>
                                     <div style={{ fontSize: "11px", color: "#b5bac1", fontWeight: 600, marginBottom: "5px" }}>
                                         Incoming Requests
+                                    </div>
+                                    <div style={{ marginBottom: "10px" }}>
+                                        <div style={{ fontSize: "12px", fontWeight: 600, color: "#ffffff", marginBottom: "5px" }}>
+                                            Blocked Request Users
+                                        </div>
+                                        <div style={{ background: "#2b2d31", borderRadius: "6px", padding: "6px", maxHeight: "140px", overflowY: "auto" }}>
+                                            {blockedRequestUsers.length === 0 ? (
+                                                <div style={{ fontSize: "11px", color: "#949ba4", textAlign: "center", padding: "12px 8px" }}>
+                                                    No users blocked.
+                                                </div>
+                                            ) : blockedRequestUsers.map(user => (
+                                                <div key={user.userId} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", background: "#1e1f22", border: "1px solid #3f4147", borderRadius: "6px", padding: "7px 8px", marginBottom: "5px" }}>
+                                                    <div style={{ minWidth: 0, flex: 1 }}>
+                                                        <div style={{ fontSize: "12px", color: "#ffffff", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{user.name}</div>
+                                                        <div style={{ fontSize: "10px", color: "#949ba4" }}>{user.userId}</div>
+                                                    </div>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => void handleUnblockRequestUser(user.userId, user.name)}
+                                                        style={btnStyle("secondary", { compact: true })}
+                                                    >
+                                                        Unblock
+                                                    </button>
+                                                </div>
+                                            ))}
+                                        </div>
                                     </div>
                                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px", padding: "4px 0" }}>
                                         <div style={{ flex: 1 }}>

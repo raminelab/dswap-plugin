@@ -5,6 +5,7 @@ import {
     getActiveIdentity,
     getActiveToken,
     getIncomingPolicy,
+    isRequestUserBlocked,
     getLockRecord,
     getPossessMemberSession,
     getPossessOwnerSession,
@@ -360,6 +361,18 @@ export class ValencedSwapTransport {
 
             if (!reqId) return;
 
+            const policy = getIncomingPolicy();
+            if (isRequestUserBlocked(fromUserId)) {
+                sendReply({
+                    type: "SWAP_DECLINE",
+                    reqId,
+                    fromName: getActiveIdentity().name,
+                    reason: "You are blocked from sending Discord Swap requests."
+                });
+                this.setBanner("info", `Blocked request from ${fromName} was automatically declined.`);
+                return;
+            }
+
             const locked = isSessionLocked();
             const cooldown = isCooldownActive();
             if (locked || cooldown) {
@@ -374,7 +387,6 @@ export class ValencedSwapTransport {
                 return;
             }
 
-            const policy = getIncomingPolicy();
             if (policy.autoReject) {
                 sendReply({
                     type: "SWAP_DECLINE",

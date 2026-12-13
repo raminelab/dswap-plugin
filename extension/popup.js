@@ -22,8 +22,6 @@ const autoAcceptSwapToggle = document.getElementById('autoAcceptSwapToggle');
 const autoAcceptPossessToggle = document.getElementById('autoAcceptPossessToggle');
 const autoRejectToggle = document.getElementById('autoRejectToggle');
 const autoPolicyBadge = document.getElementById('autoPolicyBadge');
-const blockedUserIdInput = document.getElementById('blockedUserIdInput');
-const blockedUserNameInput = document.getElementById('blockedUserNameInput');
 const blockUserBtn = document.getElementById('blockUserBtn');
 const blockedUsersList = document.getElementById('blockedUsersList');
 const syncStatusBadge = document.getElementById('syncStatusBadge');
@@ -567,6 +565,11 @@ chrome.runtime.onMessage.addListener((msg) => {
 async function init() {
   try {
     const res = await chrome.runtime.sendMessage({ action: 'INIT_POPUP' });
+    const settingsRes = await chrome.runtime.sendMessage({ action: 'GET_SETTINGS' });
+    if (!settingsRes?.ok) {
+      throw new Error(settingsRes?.error || 'Failed to load blocked request users.');
+    }
+    blockedUsers = Array.isArray(settingsRes.blockedUsers) ? settingsRes.blockedUsers : [];
     myUserId = res?.myUserId || null;
     myName = res?.myName || null;
     if (res?.workerUrl) currentWorkerUrl = res.workerUrl;
@@ -598,6 +601,7 @@ async function init() {
     } else {
       targetInfo.textContent = 'Open a logged-in Discord tab.';
     }
+    renderTargetBlockButton();
 
     if (groupState.connected) {
       setActiveTab('group');
@@ -897,6 +901,65 @@ async function handleDisconnectSync(revoke = false) {
   }
 }
 
+async function applyBlockedUsers(nextUsers) {
+  settingsError.style.display = 'none';
+  settingsError.textContent = '';
+  blockUserBtn.disabled = true;
+  try {
+    const res = await chrome.runtime.sendMessage({ action: 'SET_BLOCKED_USERS', blockedUsers: nextUsers });
+    if (!res?.ok) throw new Error(res?.error || 'Failed to update blocked users.');
+    blockedUsers = Array.isArray(res.blockedUsers) ? res.blockedUsers : [];
+    renderBlockedUsers();
+    renderTargetBlockButton();
+    showStatus('Blocked request users updated.', 'info');
+  } catch (err) {
+    settingsError.textContent = err.message;
+    settingsError.style.display = 'block';
+    showStatus(err.message || 'Failed to update blocked users.', 'error');
+  } finally {
+    renderTargetBlockButton();
+  }
+}
+
+function renderBlockedUsers() {
+  blockedUsersList.replaceChildren();
+  if (!blockedUsers.length) {
+    const empty = document.createElement('div');
+    empty.className = 'online-empty';
+    empty.textContent = 'No users blocked.';
+    blockedUsersList.appendChild(empty);
+    return;
+  }
+  blockedUsers.forEach(user => {
+    const row = document.createElement('div');
+    row.className = 'online-item';
+    const meta = document.createElement('div');
+    meta.className = 'online-user-meta';
+    const name = document.createElement('div');
+    name.className = 'online-user-name';
+    name.textContent = user.name;
+    const id = document.createElement('div');
+    id.className = 'online-user-id';
+    id.textContent = user.userId;
+    meta.append(name, id);
+    const unblock = document.createElement('button');
+    unblock.type = 'button';
+    unblock.className = 'btn btn-secondary btn-compact';
+    unblock.textContent = 'Unblock';
+    unblock.addEventListener('click', () => {
+      void applyBlockedUsers(blockedUsers.filter(entry => entry.userId !== user.userId));
+    });
+    row.append(meta, unblock);
+    blockedUsersList.appendChild(row);
+  });
+}
+
+function renderTargetBlockButton() {
+  const isBlocked = Boolean(detectedTargetId && blockedUsers.some(user => user.userId === detectedTargetId));
+  blockUserBtn.textContent = isBlocked ? 'Blocked' : 'Block Request';
+  blockUserBtn.disabled = !detectedTargetId || detectedTargetId === myUserId || isBlocked;
+}
+
 function renderAutoPolicyUI() {
   autoAcceptSwapToggle.checked = Boolean(autoAcceptSwapEnabled);
   autoAcceptPossessToggle.checked = Boolean(autoAcceptPossessEnabled);
@@ -988,11 +1051,14 @@ async function openSettingsModal() {
       autoAcceptSwapEnabled = Boolean(res.autoAcceptSwap);
       autoAcceptPossessEnabled = Boolean(res.autoAcceptPossess);
       autoRejectEnabled = Boolean(res.autoReject);
+      blockedUsers = Array.isArray(res.blockedUsers) ? res.blockedUsers : blockedUsers;
       if (res.syncState) syncState = res.syncState;
     }
   } catch (_) {}
 
   renderAutoPolicyUI();
+  renderBlockedUsers();
+  renderTargetBlockButton();
   renderSyncSettingsUI();
   workerUrlInput.value = currentWorkerUrl || defaultWorkerUrl || '';
   settingsHint.textContent = defaultWorkerUrl
@@ -1067,6 +1133,10 @@ copySyncCodeBtn.addEventListener('click', async () => {
 disconnectSyncBtn.addEventListener('click', () => void handleDisconnectSync(false));
 revokeSyncBtn.addEventListener('click', () => void handleDisconnectSync(true));
 autoPolicyBadge.addEventListener('click', openSettingsModal);
+blockUserBtn.addEventListener('click', () => {
+  if (!detectedTargetId || !detectedTargetName || detectedTargetId === myUserId) return;
+  void applyBlockedUsers([...blockedUsers, { userId: detectedTargetId, name: detectedTargetName }]);
+});
 autoAcceptSwapToggle.addEventListener('change', () => {
   if (autoAcceptSwapToggle.checked) {
     autoAcceptSwapToggle.checked = false;

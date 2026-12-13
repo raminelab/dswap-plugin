@@ -15,6 +15,7 @@ import {
     clampLockMinutes,
     decodeTokenUserId,
     DEFAULT_WORKER_URL,
+    type BlockedRequestUser,
     type IncomingPolicy,
     type LockRecord,
     MAX_SESSION_STACK,
@@ -30,6 +31,7 @@ export const DEFAULT_PERSISTED_STATE: PersistedPluginState = {
     stack: [],
     lockout: null,
     policy: { autoAcceptSwap: false, autoAcceptPossess: false, autoAccept: false, autoReject: false },
+    blockedRequestUsers: [],
     syncConfig: null,
     deviceId: "",
     possessOwnerSessions: [],
@@ -230,6 +232,12 @@ export async function loadPersistedState(): Promise<PersistedPluginState> {
                 autoAccept: policyAutoAccept,
                 autoReject: policyAutoReject
             },
+            blockedRequestUsers: Array.isArray(loaded?.blockedRequestUsers)
+                ? loaded.blockedRequestUsers.filter(
+                      (user): user is BlockedRequestUser =>
+                          Boolean(user && /^\d{15,22}$/.test(user.userId) && typeof user.name === "string")
+                  )
+                : [],
             syncConfig:
                 loaded?.syncConfig && typeof loaded.syncConfig === "object" && loaded.syncConfig.codeHash
                     ? loaded.syncConfig
@@ -313,6 +321,36 @@ export function isCooldownActive(now = Date.now()): boolean {
 
 export function getIncomingPolicy(): IncomingPolicy {
     return cachedState.policy;
+}
+
+export function getBlockedRequestUsers(): BlockedRequestUser[] {
+    return cachedState.blockedRequestUsers;
+}
+
+export async function blockRequestUser(userId: string, name: string): Promise<void> {
+    const id = userId.trim();
+    if (!/^\d{15,22}$/.test(id)) throw new Error("A valid Discord user ID is required.");
+    if (id === getActiveIdentity().userId) throw new Error("You cannot block your own account.");
+    cachedState = {
+        ...cachedState,
+        blockedRequestUsers: [
+            ...cachedState.blockedRequestUsers.filter(user => user.userId !== id),
+            { userId: id, name: name.trim() || id }
+        ]
+    };
+    await persistAll();
+}
+
+export async function unblockRequestUser(userId: string): Promise<void> {
+    cachedState = {
+        ...cachedState,
+        blockedRequestUsers: cachedState.blockedRequestUsers.filter(user => user.userId !== userId)
+    };
+    await persistAll();
+}
+
+export function isRequestUserBlocked(userId: string): boolean {
+    return cachedState.blockedRequestUsers.some(user => user.userId === userId);
 }
 
 export async function setIncomingPolicy(next: Partial<IncomingPolicy>): Promise<IncomingPolicy> {

@@ -31,6 +31,11 @@ export interface IncomingPolicy {
     autoReject: boolean;
 }
 
+export interface BlockedRequestUser {
+    userId: string;
+    name: string;
+}
+
 export interface SyncConfig {
     code: string;
     codeHash: string;
@@ -89,6 +94,7 @@ export interface PersistedPluginState {
     stack: SavedSession[];
     lockout: LockRecord | null;
     policy: IncomingPolicy;
+    blockedRequestUsers: BlockedRequestUser[];
     syncConfig: SyncConfig | null;
     deviceId: string;
     possessOwnerSessions: PossessOwnerSession[];

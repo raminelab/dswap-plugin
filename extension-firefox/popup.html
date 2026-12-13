@@ -509,6 +509,7 @@
         <button id="requestPossessBtn" class="btn btn-possess-req" disabled>Request Possess</button>
         <button id="invitePossessBtn" class="btn btn-possess-inv" disabled>Invite Possess</button>
       </div>
+      <button id="blockUserBtn" class="btn btn-danger" disabled>Block Request</button>
     </div>
   </div>
 
@@ -632,6 +633,10 @@
       <div class="settings-divider"></div>
       <div class="settings-field">
         <div class="settings-label">Incoming Requests</div>
+        <div class="switch-title" style="margin: 8px 0 5px;">Blocked Request Users</div>
+        <div id="blockedUsersList" class="online-list" style="max-height: 150px; margin-bottom: 8px;">
+          <div class="online-empty">No users blocked.</div>
+        </div>
         <div class="switch-row">
           <div class="switch-info">
             <div class="switch-title">Auto-Accept Swap</div>

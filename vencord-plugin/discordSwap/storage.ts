@@ -14,6 +14,7 @@ import {
     type AllModes,
     clampLockMinutes,
     type IncomingPolicy,
+    type BlockedRequestUser,
     type LockRecord,
     MAX_SESSION_STACK,
     type PossessMemberSession,
@@ -25,6 +26,7 @@ import {
 const KEY_STACK = "dswap_v2_stack";
 const KEY_LOCKOUT = "dswap_v2_lockout";
 const KEY_POLICY = "dswap_v2_policy";
+const KEY_BLOCKED_USERS = "dswap_v2_blocked_users";
 const KEY_SYNC = "dswap_v2_sync";
 const KEY_DEVICE_ID = "dswap_v2_device_id";
 const KEY_POSSESS_OWNERS = "dswap_v2_possess_owners";
@@ -42,6 +44,7 @@ const LOGOUT_API_REGEX = /\/api\/(?:v\d+\/)?auth\/logout\b/i;
 let cachedStack: SavedSession[] = [];
 let cachedLockout: LockRecord | null = null;
 let cachedPolicy: IncomingPolicy = { autoAcceptSwap: false, autoAcceptPossess: false, autoAccept: false, autoReject: false };
+let cachedBlockedUsers: BlockedRequestUser[] = [];
 let cachedSyncConfig: SyncConfig | null = null;
 let cachedDeviceId = "";
 let cachedPossessOwnerSessions: PossessOwnerSession[] = [];
@@ -282,10 +285,11 @@ export async function loadPersistedState(): Promise<{
     syncConfig: SyncConfig | null;
     deviceId: string;
 }> {
-    const [stackRaw, lockoutRaw, policyRaw, syncRaw, devIdRaw, possessOwnersRaw, possessMembersRaw] = await Promise.all([
+    const [stackRaw, lockoutRaw, policyRaw, blockedUsersRaw, syncRaw, devIdRaw, possessOwnersRaw, possessMembersRaw] = await Promise.all([
         dsGet<SavedSession[]>(KEY_STACK),
         dsGet<LockRecord | null>(KEY_LOCKOUT),
         dsGet<Partial<IncomingPolicy> | null>(KEY_POLICY),
+        dsGet<BlockedRequestUser[] | null>(KEY_BLOCKED_USERS),
         dsGet<SyncConfig | null>(KEY_SYNC),
         dsGet<string | null>(KEY_DEVICE_ID),
         dsGet<PossessOwnerSession[] | null>(KEY_POSSESS_OWNERS),
@@ -327,6 +331,9 @@ export async function loadPersistedState(): Promise<{
     const autoAccept = autoAcceptSwap && autoAcceptPossess;
     const autoReject = !autoAcceptSwap && !autoAcceptPossess && Boolean(policyRaw?.autoReject);
     cachedPolicy = { autoAcceptSwap, autoAcceptPossess, autoAccept, autoReject };
+    cachedBlockedUsers = Array.isArray(blockedUsersRaw)
+        ? blockedUsersRaw.filter(user => user && /^\d{15,22}$/.test(user.userId) && typeof user.name === "string")
+        : [];
 
     syncUiProtectionClasses();
     return {
@@ -415,6 +422,30 @@ export function getLockRecord(): LockRecord | null {
 
 export function getIncomingPolicy(): IncomingPolicy {
     return cachedPolicy;
+}
+
+export function getBlockedRequestUsers(): BlockedRequestUser[] {
+    return cachedBlockedUsers;
+}
+
+export async function blockRequestUser(userId: string, name: string): Promise<void> {
+    const id = userId.trim();
+    if (!/^\d{15,22}$/.test(id)) throw new Error("A valid Discord user ID is required.");
+    if (id === getActiveIdentity().userId) throw new Error("You cannot block your own account.");
+    cachedBlockedUsers = [
+        ...cachedBlockedUsers.filter(user => user.userId !== id),
+        { userId: id, name: name.trim() || id }
+    ];
+    await dsSet(KEY_BLOCKED_USERS, cachedBlockedUsers);
+}
+
+export async function unblockRequestUser(userId: string): Promise<void> {
+    cachedBlockedUsers = cachedBlockedUsers.filter(user => user.userId !== userId);
+    await dsSet(KEY_BLOCKED_USERS, cachedBlockedUsers);
+}
+
+export function isRequestUserBlocked(userId: string): boolean {
+    return cachedBlockedUsers.some(user => user.userId === userId);
 }
 
 export async function setIncomingPolicy(next: Partial<IncomingPolicy>): Promise<IncomingPolicy> {

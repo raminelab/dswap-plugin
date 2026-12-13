@@ -14,6 +14,7 @@ import {
     getActiveIdentity,
     getActiveToken,
     getIncomingPolicy,
+    isRequestUserBlocked,
     getPossessMemberSession,
     getPossessOwnerSession,
     getSessionStack,
@@ -555,6 +556,18 @@ export class SwapTransportManager {
         if (type === "SWAP_REQUEST" && reqId) {
             await checkAndHandleLockoutExpiry();
             const policy = getIncomingPolicy();
+            const senderName = typeof data.fromName === "string" && data.fromName.trim() ? data.fromName.trim() : "A friend";
+            const senderId = typeof data.fromUserId === "string" ? data.fromUserId : "";
+
+            if (isRequestUserBlocked(senderId)) {
+                if (this.inboxConnId && this.inboxOpen) {
+                    void this.sendSocket(this.inboxConnId, JSON.stringify({ type: "SWAP_DECLINE", reqId, mode }));
+                }
+                const text = `Blocked request from ${senderName} was automatically declined.`;
+                this.setBanner("info", text);
+                showToast(text, "message");
+                return;
+            }
 
             if (isSessionLocked()) {
                 if (this.inboxConnId && this.inboxOpen) {
@@ -564,7 +577,6 @@ export class SwapTransportManager {
                 return;
             }
 
-            const senderName = typeof data.fromName === "string" && data.fromName.trim() ? data.fromName.trim() : "A friend";
             const rawPossessSession = data.possessSession as Record<string, unknown> | undefined;
             const possessSession =
                 typeof rawPossessSession?.roomId === "string" &&
@@ -594,6 +606,7 @@ export class SwapTransportManager {
 
             const incoming: IncomingSwapRequest = {
                 reqId,
+                fromUserId: senderId,
                 fromName: senderName,
                 mode,
                 lockMinutes,
@@ -883,6 +896,7 @@ export class SwapTransportManager {
                     JSON.stringify({
                         type: "SWAP_REQUEST",
                         reqId,
+                        fromUserId: myUserId,
                         mode: safeMode,
                         lockMinutes: safeLockMinutes,
                         fromName: senderName,
