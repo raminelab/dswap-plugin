@@ -116,3 +116,7 @@ Remote sync changes apply after a short safety delay to avoid rapid session swit
 ## Safety Note
 
 Sharing a Discord session gives full access to that account while active. Only use this extension with people you trust, and use your own private Worker URL rather than sharing it publicly.
+
+### DISCLAIMER
+
+This program is vibe coded. I won't argue about anything, if it's not to your liking, please feel free to NOT use it.
