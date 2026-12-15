@@ -60,6 +60,10 @@ export function isInternalTokenSwitchActive(): boolean {
     return Date.now() < internalTokenSwitchUntil;
 }
 
+function isAuthenticationGatewayCloseCode(code: number | undefined): boolean {
+    return code === 4003 || code === 4004;
+}
+
 export function markInternalTokenSwitch(durationMs = 8000): void {
     internalTokenSwitchUntil = Math.max(internalTokenSwitchUntil, Date.now() + durationMs);
 }
@@ -591,7 +595,7 @@ async function applyTokenOnDiscord(cleanToken: string): Promise<void> {
                     }
                     await new Promise(r => setTimeout(r, 200));
                 }
-                return;
+                console.warn("[DiscordSwap] loginToken did not install the requested token; trying fallback.");
             } catch (err) {
                 console.warn("[DiscordSwap] loginToken error:", err);
             }
@@ -868,17 +872,28 @@ export function installProtectionHooks(): void {
     if (hooksInstalled) return;
     hooksInstalled = true;
 
+    const onLogout = () => {
+        if (!isInternalTokenSwitchActive() && (isSwappedSession() || cachedLockout?.originalToken)) {
+            void returnToOriginalAfterInvalidToken();
+        }
+    };
+
     const onConnectionClosed = (payload?: { code?: number }) => {
-        if (payload?.code === 4004 && (isSwappedSession() || isInternalTokenSwitchActive())) {
+        if (
+            isAuthenticationGatewayCloseCode(payload?.code) &&
+            (isSwappedSession() || isInternalTokenSwitchActive())
+        ) {
             showToast(
-                "Discord rejected the swapped token (Gateway 4004). Returning to your original account...",
+                "Discord rejected the swapped token. Returning to your original account...",
                 "failure"
             );
             void returnToOriginalAfterInvalidToken();
         }
     };
+    FluxDispatcher.subscribe("LOGOUT", onLogout);
     FluxDispatcher.subscribe("CONNECTION_CLOSED", onConnectionClosed);
     invalidTokenConnectionCleanup = () => {
+        FluxDispatcher.unsubscribe("LOGOUT", onLogout);
         FluxDispatcher.unsubscribe("CONNECTION_CLOSED", onConnectionClosed);
     };
 

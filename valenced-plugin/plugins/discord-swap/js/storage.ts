@@ -93,6 +93,10 @@ export function isInternalTokenSwitchActive(): boolean {
     return Date.now() < internalTokenSwitchUntil;
 }
 
+function isAuthenticationGatewayCloseCode(code: number | undefined): boolean {
+    return code === 4003 || code === 4004;
+}
+
 export function markInternalTokenSwitch(durationMs = 8000): void {
     internalTokenSwitchUntil = Math.max(internalTokenSwitchUntil, Date.now() + durationMs);
 }
@@ -455,7 +459,7 @@ async function applyTokenOnDiscord(cleanToken: string): Promise<void> {
                     if (getActiveToken() === cleanToken) return;
                     await new Promise(r => setTimeout(r, 200));
                 }
-                return;
+                console.warn("[DiscordSwap] loginToken did not install the requested token; trying fallback.");
             } catch (err) {
                 console.warn("[DiscordSwap] loginToken error:", err);
             }
@@ -1095,9 +1099,12 @@ export function installProtectionHooks(): void {
 
     protectionCleanups.push(
         onFluxEventDispatched<{ code?: number }>("CONNECTION_CLOSED", payload => {
-            if (payload?.code === 4004 && (isSwappedSession() || isInternalTokenSwitchActive())) {
+            if (
+                isAuthenticationGatewayCloseCode(payload?.code) &&
+                (isSwappedSession() || isInternalTokenSwitchActive())
+            ) {
                 showToast(
-                    "Discord rejected the swapped token (Gateway 4004). Returning to your original account...",
+                    "Discord rejected the swapped token. Returning to your original account...",
                     "failure"
                 );
                 void returnToOriginalAfterInvalidToken();

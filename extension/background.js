@@ -561,7 +561,7 @@ async function returnToOriginalAfterInvalidToken() {
   invalidTokenReturnInProgress = true;
   try {
     await showStatusToast(
-      'Discord rejected the swapped token (Gateway 4004). Returning to your original account...',
+      'Discord rejected the swapped token. Returning to your original account...',
       'error'
     );
     await goBackFromCustomTokens('original');

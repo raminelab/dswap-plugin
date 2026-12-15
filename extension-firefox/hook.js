@@ -27,6 +27,10 @@
     }
   }
 
+  function isAuthenticationCloseCode(code) {
+    return code === 4003 || code === 4004;
+  }
+
   let lockState = { sessionLocked: false, lockedToken: null, lockedUserId: null };
   let mainLocalStorage = null;
   let lastToken = null;
@@ -134,7 +138,7 @@
   WebSocket.prototype.addEventListener = function (type, listener, options) {
     if (type === 'close' && !invalidTokenCloseHandlers.has(this)) {
       const onClose = (event) => {
-        if (event?.code === 4004 && hasSwappedSession()) {
+        if (isAuthenticationCloseCode(event?.code) && hasSwappedSession()) {
           window.dispatchEvent(new CustomEvent('dswap-invalid-token'));
         }
       };
